@@ -1,0 +1,698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 1/9] rocm-mi210-runtime-compat
+
+ROCm / MI210 runtime compatibility (distributed init without NVML, offline wandb, AdamW without TE master weights, attention and text-encoder fallbacks)
+---
+ .../_src/imaginaire/utils/distributed.py      | 28 ++++++------
+ .../_src/imaginaire/utils/distributed_test.py | 23 ++++++++++
+ .../imaginaire/utils/optim_instantiate.py     | 11 ++++-
+ .../_src/imaginaire/utils/wandb_util.py       | 11 ++++-
+ .../_src/imaginaire/utils/wandb_util_test.py  |  8 ++++
+ .../_src/predict2/callbacks/device_monitor.py |  9 ++++
+ .../predict2/callbacks/device_monitor_test.py | 22 +++++++++
+ .../_src/predict2/callbacks/wandb_log.py      | 28 +++++++-----
+ .../_src/predict2/checkpointer/dcp.py         |  2 +-
+ .../_src/predict2/networks/minimal_v4_dit.py  | 45 ++++++++++++++-----
+ .../predict2/networks/minimal_v4_dit_test.py  | 12 +++++
+ .../_src/predict2/networks/wan2pt1.py         |  9 +++-
+ .../predict2/text_encoders/text_encoder.py    | 38 +++++++++-------
+ .../_src/predict2/utils/optim_instantiate.py  | 16 +++++--
+ .../_src/reason1/parallelisms/optimizer.py    | 23 ++++++----
+ cosmos_policy/config/callbacks.py             | 13 ++----
+ cosmos_policy/scripts/verify_rocm.py          | 30 +++++++++++++
+ requirements-rocm.txt                         |  7 +++
+ 18 files changed, 258 insertions(+), 77 deletions(-)
+ create mode 100644 cosmos_policy/_src/imaginaire/utils/distributed_test.py
+ create mode 100644 cosmos_policy/_src/imaginaire/utils/wandb_util_test.py
+ create mode 100644 cosmos_policy/_src/predict2/callbacks/device_monitor_test.py
+ create mode 100644 cosmos_policy/_src/predict2/networks/minimal_v4_dit_test.py
+ create mode 100644 cosmos_policy/scripts/verify_rocm.py
+ create mode 100644 requirements-rocm.txt
+
+diff --git a/cosmos_policy/_src/imaginaire/utils/distributed.py b/cosmos_policy/_src/imaginaire/utils/distributed.py
+index e52f096..03199c8 100644
+--- a/cosmos_policy/_src/imaginaire/utils/distributed.py
++++ b/cosmos_policy/_src/imaginaire/utils/distributed.py
+@@ -51,14 +51,16 @@ def init() -> int | None:
+     if dist.is_initialized():
+         return torch.cuda.current_device()
+ 
+-    # Set GPU affinity.
+-    pynvml.nvmlInit()
+     local_rank = int(os.getenv("LOCAL_RANK", 0))
+-    try:
+-        device = Device(local_rank)
+-        os.sched_setaffinity(0, device.get_cpu_affinity())
+-    except pynvml.NVMLError as e:
+-        log.warning(f"Failed to set device affinity: {e}")
++    is_rocm = torch.version.hip is not None
++    if not is_rocm:
++        # Set GPU affinity through NVIDIA's management library.
++        try:
++            pynvml.nvmlInit()
++            device = Device(local_rank)
++            os.sched_setaffinity(0, device.get_cpu_affinity())
++        except pynvml.NVMLError as e:
++            log.warning(f"Failed to set device affinity: {e}")
+     # Set up NCCL communication.
+     os.environ["TORCH_NCCL_BLOCKING_WAIT"] = "0"
+     os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+@@ -73,12 +75,12 @@ def init() -> int | None:
+             f"Initialized distributed training with local rank {local_rank} with timeout {timeout_seconds}",
+             rank0_only=False,
+         )
+-    # Increase the L2 fetch granularity for faster speed.
+-    _libcudart = ctypes.CDLL("libcudart.so")
+-    # Set device limit on the current device.
+-    p_value = ctypes.cast((ctypes.c_int * 1)(), ctypes.POINTER(ctypes.c_int))
+-    _libcudart.cudaDeviceSetLimit(ctypes.c_int(0x05), ctypes.c_int(128))
+-    _libcudart.cudaDeviceGetLimit(p_value, ctypes.c_int(0x05))
++    if not is_rocm:
++        # Increase the L2 fetch granularity through NVIDIA's CUDA runtime.
++        _libcudart = ctypes.CDLL("libcudart.so")
++        p_value = ctypes.cast((ctypes.c_int * 1)(), ctypes.POINTER(ctypes.c_int))
++        _libcudart.cudaDeviceSetLimit(ctypes.c_int(0x05), ctypes.c_int(128))
++        _libcudart.cudaDeviceGetLimit(p_value, ctypes.c_int(0x05))
+     log.info(f"Training with {get_world_size()} GPUs.")
+ 
+ 
+diff --git a/cosmos_policy/_src/imaginaire/utils/distributed_test.py b/cosmos_policy/_src/imaginaire/utils/distributed_test.py
+new file mode 100644
+index 0000000..1f95044
+--- /dev/null
++++ b/cosmos_policy/_src/imaginaire/utils/distributed_test.py
+@@ -0,0 +1,23 @@
++import pytest
++
++from cosmos_policy._src.imaginaire.utils import distributed
++
++
++def test_init_skips_nvidia_runtime_on_rocm(monkeypatch: pytest.MonkeyPatch) -> None:
++    monkeypatch.setattr(distributed.torch.version, "hip", "6.4")
++    monkeypatch.setattr(distributed.dist, "is_initialized", lambda: False)
++    monkeypatch.setattr(distributed.dist, "is_available", lambda: True)
++    monkeypatch.setattr(distributed.dist, "init_process_group", lambda **kwargs: None)
++    monkeypatch.setattr(distributed.torch.cuda, "set_device", lambda device: None)
++    monkeypatch.setattr(
++        distributed.pynvml,
++        "nvmlInit",
++        lambda: pytest.fail("ROCm initialization must not load NVML"),
++    )
++    monkeypatch.setattr(
++        distributed.ctypes,
++        "CDLL",
++        lambda library: pytest.fail(f"ROCm initialization must not load {library}"),
++    )
++
++    distributed.init()
+diff --git a/cosmos_policy/_src/imaginaire/utils/optim_instantiate.py b/cosmos_policy/_src/imaginaire/utils/optim_instantiate.py
+index d6e3c15..fc261da 100644
+--- a/cosmos_policy/_src/imaginaire/utils/optim_instantiate.py
++++ b/cosmos_policy/_src/imaginaire/utils/optim_instantiate.py
+@@ -18,7 +18,6 @@ import torch
+ from torch import nn
+ 
+ from cosmos_policy._src.imaginaire.utils import log
+-from cosmos_policy._src.imaginaire.utils.fused_adam import FusedAdam
+ 
+ 
+ def get_regular_param_group(net: nn.Module):
+@@ -60,7 +59,15 @@ def get_base_optimizer(
+     if optim_type == "adamw":
+         opt_cls = torch.optim.AdamW
+     elif optim_type == "fusedadam":
+-        opt_cls = FusedAdam
++        try:
++            from cosmos_policy._src.imaginaire.utils.fused_adam import FusedAdam
++
++            opt_cls = FusedAdam
++        except ImportError:
++            log.warning("Transformer Engine is unavailable; using PyTorch fused AdamW.")
++            opt_cls = torch.optim.AdamW
++            kwargs.pop("master_weights", None)
++            kwargs["fused"] = True
+     else:
+         raise ValueError(f"Unknown optimizer type: {optim_type}")
+ 
+diff --git a/cosmos_policy/_src/imaginaire/utils/wandb_util.py b/cosmos_policy/_src/imaginaire/utils/wandb_util.py
+index 4d39c97..08b3457 100644
+--- a/cosmos_policy/_src/imaginaire/utils/wandb_util.py
++++ b/cosmos_policy/_src/imaginaire/utils/wandb_util.py
+@@ -32,6 +32,15 @@ if TYPE_CHECKING:
+     from cosmos_policy._src.imaginaire.model import ImaginaireModel
+ 
+ 
++def _generate_wandb_id() -> str:
++    if hasattr(wandb.util, "generate_id"):
++        return wandb.util.generate_id()
++
++    from wandb.sdk.lib.runid import generate_id
++
++    return generate_id()
++
++
+ @distributed.rank0_only
+ def init_wandb(config: Config, model: ImaginaireModel) -> None:
+     """Initialize Weights & Biases (wandb) logger.
+@@ -51,7 +60,7 @@ def init_wandb(config: Config, model: ImaginaireModel) -> None:
+     wandb_id = _read_wandb_id(config_job, config_checkpoint)
+     if wandb_id is None:
+         # Generate a new W&B job ID.
+-        wandb_id = wandb.util.generate_id()
++        wandb_id = _generate_wandb_id()
+         _write_wandb_id(config_job, config_checkpoint, wandb_id=wandb_id)
+         log.info(f"Generating new wandb ID: {wandb_id}")
+     else:
+diff --git a/cosmos_policy/_src/imaginaire/utils/wandb_util_test.py b/cosmos_policy/_src/imaginaire/utils/wandb_util_test.py
+new file mode 100644
+index 0000000..462581d
+--- /dev/null
++++ b/cosmos_policy/_src/imaginaire/utils/wandb_util_test.py
+@@ -0,0 +1,8 @@
++from cosmos_policy._src.imaginaire.utils import wandb_util
++
++
++def test_generate_wandb_id_supports_current_wandb():
++    wandb_id = wandb_util._generate_wandb_id()
++
++    assert isinstance(wandb_id, str)
++    assert wandb_id
+diff --git a/cosmos_policy/_src/predict2/callbacks/device_monitor.py b/cosmos_policy/_src/predict2/callbacks/device_monitor.py
+index cb0f942..fcba104 100644
+--- a/cosmos_policy/_src/predict2/callbacks/device_monitor.py
++++ b/cosmos_policy/_src/predict2/callbacks/device_monitor.py
+@@ -102,8 +102,14 @@ class DeviceMonitor(EveryN):
+         self.upload_every_n = upload_every_n_mul * every_n
+ 
+         self.log_memory_detail = log_memory_detail
++        self.enabled = True
+ 
+     def on_train_start(self, model, iteration=0):
++        if torch.version.hip is not None:
++            self.enabled = False
++            log.warning("DeviceMonitor is disabled on ROCm because it requires NVIDIA NVML")
++            return
++
+         torch.cuda.reset_peak_memory_stats()
+         self.world_size = distributed.get_world_size()
+         self.rank = distributed.get_rank()
+@@ -125,6 +131,9 @@ class DeviceMonitor(EveryN):
+         loss: torch.Tensor,
+         iteration: int,
+     ) -> None:
++        if not self.enabled:
++            return
++
+         cur_process = psutil.Process(os.getpid())
+         cpu_memory_usage = sum(p.memory_info().rss for p in [cur_process] + cur_process.children(recursive=True))
+         cpu_mem_gb = cpu_memory_usage / (1024**3)
+diff --git a/cosmos_policy/_src/predict2/callbacks/device_monitor_test.py b/cosmos_policy/_src/predict2/callbacks/device_monitor_test.py
+new file mode 100644
+index 0000000..d90658f
+--- /dev/null
++++ b/cosmos_policy/_src/predict2/callbacks/device_monitor_test.py
+@@ -0,0 +1,22 @@
++from types import SimpleNamespace
++
++from cosmos_policy._src.predict2.callbacks import device_monitor
++
++
++def test_device_monitor_is_disabled_on_rocm(monkeypatch, tmp_path):
++    monitor = device_monitor.DeviceMonitor(every_n=1)
++    monitor.config = SimpleNamespace(job=SimpleNamespace(path_local=str(tmp_path)))
++
++    monkeypatch.setattr(device_monitor.torch.version, "hip", "7.0")
++    monkeypatch.setattr(device_monitor.torch.cuda, "reset_peak_memory_stats", lambda: None)
++    monkeypatch.setattr(device_monitor.distributed, "get_world_size", lambda: 1)
++    monkeypatch.setattr(device_monitor.distributed, "get_rank", lambda: 0)
++    monkeypatch.setattr(
++        device_monitor.pynvml,
++        "nvmlDeviceGetHandleByIndex",
++        lambda _rank: (_ for _ in ()).throw(AssertionError("NVML must not be used on ROCm")),
++    )
++
++    monitor.on_train_start(model=None)
++
++    assert monitor.enabled is False
+diff --git a/cosmos_policy/_src/predict2/callbacks/wandb_log.py b/cosmos_policy/_src/predict2/callbacks/wandb_log.py
+index 4ce9a83..7e86370 100644
+--- a/cosmos_policy/_src/predict2/callbacks/wandb_log.py
++++ b/cosmos_policy/_src/predict2/callbacks/wandb_log.py
+@@ -30,6 +30,23 @@ from cosmos_policy._src.imaginaire.utils.callback import Callback
+ from cosmos_policy._src.imaginaire.utils.easy_io import easy_io
+ 
+ 
++def _distributed_means(*totals: float | torch.Tensor, count: int) -> tuple[float, ...]:
++    device = next((total.device for total in totals if torch.is_tensor(total)), None)
++    if device is None:
++        device = torch.device("cuda", torch.cuda.current_device()) if dist.is_initialized() else torch.device("cpu")
++
++    stats = torch.zeros(len(totals) + 1, device=device, dtype=torch.float32)
++    for index, total in enumerate(totals):
++        stats[index] = total
++    stats[-1] = count
++    dist.all_reduce(stats, op=dist.ReduceOp.SUM)
++
++    global_count = stats[-1].item()
++    if global_count == 0:
++        return (0.0,) * len(totals)
++    return tuple((stats[:-1] / global_count).tolist())
++
++
+ @dataclass
+ class _LossRecord:
+     loss: float = 0
+@@ -42,16 +59,7 @@ class _LossRecord:
+         self.edm_loss = 0
+ 
+     def get_stat(self) -> Tuple[float, float]:
+-        if self.iter_count > 0:
+-            avg_loss = self.loss / self.iter_count
+-            avg_edm_loss = self.edm_loss / self.iter_count
+-            dist.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+-            dist.all_reduce(avg_edm_loss, op=dist.ReduceOp.AVG)
+-            avg_loss = avg_loss.item()
+-            avg_edm_loss = avg_edm_loss.item()
+-        else:
+-            avg_loss = 0
+-            avg_edm_loss = 0
++        avg_loss, avg_edm_loss = _distributed_means(self.loss, self.edm_loss, count=self.iter_count)
+         self.reset()
+         return avg_loss, avg_edm_loss
+ 
+diff --git a/cosmos_policy/_src/predict2/checkpointer/dcp.py b/cosmos_policy/_src/predict2/checkpointer/dcp.py
+index 6f0a45c..661ca8b 100644
+--- a/cosmos_policy/_src/predict2/checkpointer/dcp.py
++++ b/cosmos_policy/_src/predict2/checkpointer/dcp.py
+@@ -598,7 +598,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
+                 self.callbacks.on_load_checkpoint(model, state_dict=_state_dict)
+             log.critical(f"Loaded checkpoint from {checkpoint_path} in iteration {iteration}")
+         else:
+-            log.info("Training from scratch.")
++            log.info("No DCP checkpoint loaded; starting optimizer and training state from scratch.")
+         torch.cuda.empty_cache()
+ 
+         if self.callbacks is not None:
+diff --git a/cosmos_policy/_src/predict2/networks/minimal_v4_dit.py b/cosmos_policy/_src/predict2/networks/minimal_v4_dit.py
+index aa530af..447a6de 100644
+--- a/cosmos_policy/_src/predict2/networks/minimal_v4_dit.py
++++ b/cosmos_policy/_src/predict2/networks/minimal_v4_dit.py
+@@ -33,7 +33,6 @@ except ImportError:
+ import numpy as np
+ import torch
+ import torch.amp as amp
+-import transformer_engine as te
+ from einops import rearrange, repeat
+ from einops.layers.torch import Rearrange
+ from packaging.version import Version
+@@ -49,10 +48,24 @@ except ImportError:
+ 
+ from torchvision import transforms
+ 
+-if Version(te.__version__) >= Version("2.8.0"):
+-    from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
+-else:
+-    from transformer_engine.pytorch.attention import apply_rotary_pos_emb
++try:
++    import transformer_engine as te
++
++    RMSNorm = te.pytorch.RMSNorm
++    if Version(te.__version__) >= Version("2.8.0"):
++        from transformer_engine.pytorch.attention.rope import apply_rotary_pos_emb
++    else:
++        from transformer_engine.pytorch.attention import apply_rotary_pos_emb
++except ImportError:
++    te = None
++    RMSNorm = torch.nn.RMSNorm
++    from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
++
++    def apply_rotary_pos_emb(tensor, freqs, tensor_format="bshd", fused=False):
++        del fused
++        if tensor_format == "bshd":
++            return _apply_rotary_pos_emb_bshd(tensor.transpose(0, 1), freqs).transpose(0, 1)
++        return _apply_rotary_pos_emb_bshd(tensor, freqs)
+ from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
+ 
+ from cosmos_policy._src.imaginaire.attention import attention
+@@ -452,10 +465,10 @@ class Attention(nn.Module):
+         self.use_wan_fp32_strategy = use_wan_fp32_strategy
+ 
+         self.q_proj = nn.Linear(query_dim, inner_dim, bias=False)
+-        self.q_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.q_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.k_proj = nn.Linear(context_dim, inner_dim, bias=False)
+-        self.k_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+         self.v_proj = nn.Linear(context_dim, inner_dim, bias=False)
+         self.v_norm = nn.Identity()
+@@ -464,6 +477,8 @@ class Attention(nn.Module):
+         self.output_dropout = nn.Dropout(dropout) if dropout > 1e-4 else nn.Identity()
+ 
+         if self.backend == "transformer_engine":
++            if te is None:
++                raise RuntimeError("Transformer Engine attention was selected but is not installed.")
+             from transformer_engine.pytorch.attention import DotProductAttention
+ 
+             self.attn_op = DotProductAttention(
+@@ -586,7 +601,7 @@ class I2VCrossAttention(Attention):
+         inner_dim = self.head_dim * self.n_heads
+         self.k_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+         self.v_img = nn.Linear(img_latent_dim, inner_dim, bias=False)
+-        self.k_img_norm = te.pytorch.RMSNorm(self.head_dim, eps=1e-6)
++        self.k_img_norm = RMSNorm(self.head_dim, eps=1e-6)
+ 
+     def init_weights(self) -> None:
+         super().init_weights()
+@@ -1158,6 +1173,7 @@ class Block(nn.Module):
+         context_dim: int,
+         num_heads: int,
+         mlp_ratio: float = 4.0,
++        dropout: float = 0.0,
+         use_adaln_lora: bool = False,
+         adaln_lora_dim: int = 256,
+         backend: str = "transformer_engine",
+@@ -1172,6 +1188,7 @@ class Block(nn.Module):
+             None,
+             num_heads,
+             x_dim // num_heads,
++            dropout=dropout,
+             qkv_format="bshd",
+             backend=backend,
+             use_wan_fp32_strategy=use_wan_fp32_strategy,
+@@ -1181,7 +1198,13 @@ class Block(nn.Module):
+ 
+         if image_context_dim is None:
+             self.cross_attn = Attention(
+-                x_dim, context_dim, num_heads, x_dim // num_heads, qkv_format="bshd", backend=backend
++                x_dim,
++                context_dim,
++                num_heads,
++                x_dim // num_heads,
++                dropout=dropout,
++                qkv_format="bshd",
++                backend=backend,
+             )
+         else:
+             self.cross_attn = I2VCrossAttention(
+@@ -1459,6 +1482,7 @@ class MiniTrainDIT(WeightTrainingStat):
+         num_blocks: int = 10,
+         num_heads: int = 16,
+         mlp_ratio: float = 4.0,
++        dropout: float = 0.0,
+         atten_backend: str = "transformer_engine",
+         # cross attention settings
+         crossattn_emb_channels: int = 1024,
+@@ -1534,6 +1558,7 @@ class MiniTrainDIT(WeightTrainingStat):
+                     context_dim=crossattn_emb_channels,
+                     num_heads=num_heads,
+                     mlp_ratio=mlp_ratio,
++                    dropout=dropout,
+                     use_adaln_lora=use_adaln_lora,
+                     adaln_lora_dim=adaln_lora_dim,
+                     backend=atten_backend,
+@@ -1554,7 +1579,7 @@ class MiniTrainDIT(WeightTrainingStat):
+             use_wan_fp32_strategy=self.use_wan_fp32_strategy,
+         )
+ 
+-        self.t_embedding_norm = te.pytorch.RMSNorm(model_channels, eps=1e-6)
++        self.t_embedding_norm = RMSNorm(model_channels, eps=1e-6)
+         if extra_image_context_dim is not None:
+             self.img_context_proj = nn.Sequential(
+                 nn.Linear(
+diff --git a/cosmos_policy/_src/predict2/networks/minimal_v4_dit_test.py b/cosmos_policy/_src/predict2/networks/minimal_v4_dit_test.py
+new file mode 100644
+index 0000000..7f27daf
+--- /dev/null
++++ b/cosmos_policy/_src/predict2/networks/minimal_v4_dit_test.py
+@@ -0,0 +1,12 @@
++import torch
++
++from cosmos_policy._src.predict2.networks.minimal_v4_dit import Block
++
++
++def test_block_applies_configured_attention_dropout():
++    block = Block(x_dim=8, context_dim=8, num_heads=2, backend="torch", dropout=0.1)
++
++    assert isinstance(block.self_attn.output_dropout, torch.nn.Dropout)
++    assert block.self_attn.output_dropout.p == 0.1
++    assert isinstance(block.cross_attn.output_dropout, torch.nn.Dropout)
++    assert block.cross_attn.output_dropout.p == 0.1
+diff --git a/cosmos_policy/_src/predict2/networks/wan2pt1.py b/cosmos_policy/_src/predict2/networks/wan2pt1.py
+index 2906813..e9f044b 100644
+--- a/cosmos_policy/_src/predict2/networks/wan2pt1.py
++++ b/cosmos_policy/_src/predict2/networks/wan2pt1.py
+@@ -37,7 +37,14 @@ from torch.distributed._composable.fsdp import fully_shard
+ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper as ptd_checkpoint_wrapper
+ from torch.nn.modules.module import _IncompatibleKeys
+ from torchvision import transforms
+-from transformer_engine.pytorch.attention import DotProductAttention
++
++try:
++    from transformer_engine.pytorch.attention import DotProductAttention
++except ImportError:
++    class DotProductAttention(nn.Module):
++        def __init__(self, *args, **kwargs):
++            super().__init__()
++            raise RuntimeError("Transformer Engine attention was selected but is not installed.")
+ 
+ from cosmos_policy._src.imaginaire.utils import log
+ from cosmos_policy._src.imaginaire.utils.context_parallel import split_inputs_cp
+diff --git a/cosmos_policy/_src/predict2/text_encoders/text_encoder.py b/cosmos_policy/_src/predict2/text_encoders/text_encoder.py
+index edd363b..e8f232f 100644
+--- a/cosmos_policy/_src/predict2/text_encoders/text_encoder.py
++++ b/cosmos_policy/_src/predict2/text_encoders/text_encoder.py
+@@ -14,6 +14,7 @@
+ # limitations under the License.
+ 
+ import os
++from typing import Any
+ 
+ import attrs
+ import torch
+@@ -27,25 +28,16 @@ from cosmos_policy._src.imaginaire.utils.embedding_concat_strategy import (
+     EmbeddingConcatStrategy as EmbeddingConcatStrategy,
+ )
+ from cosmos_policy._src.predict2.models.utils import load_state_dict, load_state_dict_from_folder
+-from cosmos_policy._src.predict2.text_encoders.reason1 import QwenVLBaseModel
+-from cosmos_policy._src.reason1.configs.default.model_config_qwen import QwenModelConfig, QwenVisionConfig
+-from cosmos_policy._src.reason1.tokenizer.processor import build_tokenizer
+ 
+ NUM_EMBEDDING_PADDING_TOKENS = 512
+ 
+ 
+-@attrs.define(slots=False)
+-class TextEncoderConfig:
+-    """
+-    Config for the text encoder model
+-    """
++def _default_model_config():
++    from cosmos_policy._src.predict2.text_encoders.reason1 import QwenVLBaseModel
++    from cosmos_policy._src.reason1.configs.default.model_config_qwen import QwenModelConfig, QwenVisionConfig
++    from cosmos_policy._src.reason1.tokenizer.processor import build_tokenizer
+ 
+-    compute_online: bool = False
+-    embedding_concat_strategy: str = str(EmbeddingConcatStrategy.MEAN_POOLING)
+-    n_layers_per_group: int = 5
+-    ckpt_path: str = "s3://bucket/cosmos_reasoning1/sft_exp700/sft_exp721-1_qwen7b_tl_721_5vs5_s3_balanced_n32_resume_16k/checkpoints/iter_000016000/model/"
+-    s3_credential_path: str = "credentials/s3_checkpoint.secret"
+-    model_config: QwenVLBaseModel = L(QwenVLBaseModel)(
++    return L(QwenVLBaseModel)(
+         model_config=L(QwenModelConfig)(
+             tokenizer_type="Qwen/Qwen2.5-VL-7B-Instruct",
+             name_or_path="Qwen/Qwen2.5-VL-7B-Instruct",
+@@ -60,12 +52,24 @@ class TextEncoderConfig:
+             vision_config=L(QwenVisionConfig)(out_hidden_size=3584),
+             output_hidden_states=True,
+         ),
+-        tokenizer=L(build_tokenizer)(
+-            tokenizer_type="Qwen/Qwen2.5-VL-7B-Instruct",
+-        ),
++        tokenizer=L(build_tokenizer)(tokenizer_type="Qwen/Qwen2.5-VL-7B-Instruct"),
+     )
+ 
+ 
++@attrs.define(slots=False)
++class TextEncoderConfig:
++    """
++    Config for the text encoder model
++    """
++
++    compute_online: bool = False
++    embedding_concat_strategy: str = str(EmbeddingConcatStrategy.MEAN_POOLING)
++    n_layers_per_group: int = 5
++    ckpt_path: str = "s3://bucket/cosmos_reasoning1/sft_exp700/sft_exp721-1_qwen7b_tl_721_5vs5_s3_balanced_n32_resume_16k/checkpoints/iter_000016000/model/"
++    s3_credential_path: str = "credentials/s3_checkpoint.secret"
++    model_config: Any = attrs.field(factory=_default_model_config)
++
++
+ class TextEncoder:
+     def __init__(self, config: TextEncoderConfig, device: str = "cuda"):
+         self.config = config
+diff --git a/cosmos_policy/_src/predict2/utils/optim_instantiate.py b/cosmos_policy/_src/predict2/utils/optim_instantiate.py
+index 5b3e530..3c8cda2 100644
+--- a/cosmos_policy/_src/predict2/utils/optim_instantiate.py
++++ b/cosmos_policy/_src/predict2/utils/optim_instantiate.py
+@@ -20,7 +20,6 @@ from omegaconf import ListConfig
+ from torch import nn
+ 
+ from cosmos_policy._src.imaginaire.utils import log
+-from cosmos_policy._src.predict2.utils.fused_adam_dtensor import FusedAdam
+ 
+ 
+ def get_regular_param_group(net: nn.Module):
+@@ -58,10 +57,21 @@ def get_base_optimizer(
+         },
+     ]
+ 
+-    if optim_type == "adamw":
++    if optim_type == "adam":
++        opt_cls = torch.optim.Adam
++        kwargs.pop("master_weights", None)
++    elif optim_type == "adamw":
+         opt_cls = torch.optim.AdamW
+     elif optim_type == "fusedadam":
+-        opt_cls = FusedAdam
++        try:
++            from cosmos_policy._src.predict2.utils.fused_adam_dtensor import FusedAdam
++
++            opt_cls = FusedAdam
++        except ImportError:
++            log.warning("Transformer Engine is unavailable; using PyTorch fused AdamW.")
++            opt_cls = torch.optim.AdamW
++            kwargs.pop("master_weights", None)
++            kwargs["fused"] = True
+     else:
+         raise ValueError(f"Unknown optimizer type: {optim_type}")
+ 
+diff --git a/cosmos_policy/_src/reason1/parallelisms/optimizer.py b/cosmos_policy/_src/reason1/parallelisms/optimizer.py
+index 353bfba..0657190 100644
+--- a/cosmos_policy/_src/reason1/parallelisms/optimizer.py
++++ b/cosmos_policy/_src/reason1/parallelisms/optimizer.py
+@@ -28,7 +28,6 @@ from torch.optim.lr_scheduler import LambdaLR
+ 
+ from cosmos_policy._src.imaginaire.utils import log
+ from cosmos_policy._src.reason1.configs.default.model_config import FSDP2ModelConfig
+-from cosmos_policy._src.reason1.utils.fused_adam import FusedAdam
+ 
+ 
+ def _optimizer_cls(params: List[nn.Parameter], optimizer_kwargs: Dict[str, Any], name: str):
+@@ -37,14 +36,20 @@ def _optimizer_cls(params: List[nn.Parameter], optimizer_kwargs: Dict[str, Any],
+     elif name == "AdamW":
+         optimizer = torch.optim.AdamW(params, **optimizer_kwargs)
+     elif name == "FusedAdam":
+-        optimizer = FusedAdam(
+-            params,
+-            lr=optimizer_kwargs["lr"],
+-            weight_decay=optimizer_kwargs["weight_decay"],
+-            betas=optimizer_kwargs["betas"],
+-            capturable=True,
+-            master_weights=True,
+-        )
++        try:
++            from cosmos_policy._src.reason1.utils.fused_adam import FusedAdam
++
++            optimizer = FusedAdam(
++                params,
++                lr=optimizer_kwargs["lr"],
++                weight_decay=optimizer_kwargs["weight_decay"],
++                betas=optimizer_kwargs["betas"],
++                capturable=True,
++                master_weights=True,
++            )
++        except ImportError:
++            log.warning("Transformer Engine is unavailable; using PyTorch fused AdamW.")
++            optimizer = torch.optim.AdamW(params, **optimizer_kwargs)
+     else:
+         raise NotImplementedError(f"Optimizer {name} not added.")
+     return optimizer
+diff --git a/cosmos_policy/config/callbacks.py b/cosmos_policy/config/callbacks.py
+index eee6257..5d1f2d4 100644
+--- a/cosmos_policy/config/callbacks.py
++++ b/cosmos_policy/config/callbacks.py
+@@ -13,8 +13,6 @@
+ # -----------------------------------------------------------------------------
+ 
+ from dataclasses import dataclass
+-from typing import Tuple
+-
+ import torch
+ import torch.distributed as dist
+ import torch.utils.data
+@@ -26,7 +24,7 @@ from cosmos_policy._src.imaginaire.model import ImaginaireModel
+ from cosmos_policy._src.imaginaire.utils import distributed, log
+ from cosmos_policy._src.imaginaire.utils.callback import WandBCallback as WandBCallbackImage
+ from cosmos_policy._src.imaginaire.utils.easy_io import easy_io
+-from cosmos_policy._src.predict2.callbacks.wandb_log import _LossRecord
++from cosmos_policy._src.predict2.callbacks.wandb_log import _LossRecord, _distributed_means
+ 
+ 
+ @dataclass
+@@ -38,13 +36,8 @@ class _LossRecordNoEDM:
+         self.loss = 0
+         self.iter_count = 0
+ 
+-    def get_stat(self) -> Tuple[float, float]:
+-        if self.iter_count > 0:
+-            avg_loss = self.loss / self.iter_count
+-            dist.all_reduce(avg_loss, op=dist.ReduceOp.AVG)
+-            avg_loss = avg_loss.item()
+-        else:
+-            avg_loss = 0
++    def get_stat(self) -> float:
++        (avg_loss,) = _distributed_means(self.loss, count=self.iter_count)
+         self.reset()
+         return avg_loss
+ 
+diff --git a/cosmos_policy/scripts/verify_rocm.py b/cosmos_policy/scripts/verify_rocm.py
+new file mode 100644
+index 0000000..68befd9
+--- /dev/null
++++ b/cosmos_policy/scripts/verify_rocm.py
+@@ -0,0 +1,30 @@
++"""Fail-fast ROCm/PyTorch training smoke test."""
++
++import os
++
++import torch
++
++
++def main() -> None:
++    assert torch.version.hip, f"Expected a ROCm Torch build, got torch={torch.__version__}"
++    assert torch.version.cuda is None, f"CUDA Torch build detected: CUDA {torch.version.cuda}"
++    assert torch.cuda.is_available(), "ROCm GPU is not visible to PyTorch"
++
++    device = torch.device("cuda")  # PyTorch intentionally uses the CUDA API for ROCm.
++    props = torch.cuda.get_device_properties(device)
++    x = torch.randn(256, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
++    loss = (x @ x.T).float().mean()
++    loss.backward()
++    optimizer = torch.optim.AdamW([x], lr=1e-3, fused=True)
++    optimizer.step()
++    torch.cuda.synchronize()
++
++    masks = {name: os.environ.get(name) for name in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
++    print(f"torch={torch.__version__} hip={torch.version.hip}")
++    print(f"device={props.name} vram={props.total_memory / 2**30:.1f} GiB")
++    print(f"visibility={masks}")
++    print("ROCm BF16 forward/backward and fused AdamW: OK")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/requirements-rocm.txt b/requirements-rocm.txt
+new file mode 100644
+index 0000000..5d8d959
+--- /dev/null
++++ b/requirements-rocm.txt
+@@ -0,0 +1,7 @@
++--extra-index-url https://download.pytorch.org/whl/rocm6.4
++
++torch==2.9.1+rocm6.4
++torchvision==0.24.1+rocm6.4
++torchaudio==2.9.1+rocm6.4
++h5py==3.16.0
++transformers==4.57.1

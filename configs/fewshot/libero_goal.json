@@ -1,0 +1,748 @@
+{
+ "confirmed_on": "2026-09-25",
+ "conversion": "2026-12-13: copied unchanged (sample ids, frames, image sha256) into the repo format: relative image paths, suite, texts_sha256 of the texts the references were picked under",
+ "converted_from": [
+  "qwen-phase-judge-20260925/fewshot/fewshot_selection.json",
+  "qwen-phase-judge-20260925/fewshot_tasks_5_9/fewshot_selection.json"
+ ],
+ "episodes": {
+  "0": [
+   "goal_0/demo_18",
+   "goal_0/demo_3",
+   "goal_0/demo_8"
+  ],
+  "1": [
+   "goal_1/demo_1",
+   "goal_1/demo_11",
+   "goal_1/demo_16",
+   "goal_1/demo_6"
+  ],
+  "2": [
+   "goal_2/demo_12",
+   "goal_2/demo_36",
+   "goal_2/demo_42",
+   "goal_2/demo_47"
+  ],
+  "3": [
+   "goal_3/demo_17",
+   "goal_3/demo_27",
+   "goal_3/demo_33"
+  ],
+  "4": [
+   "goal_4/demo_11",
+   "goal_4/demo_26",
+   "goal_4/demo_27",
+   "goal_4/demo_28",
+   "goal_4/demo_44"
+  ],
+  "5": [
+   "goal_5/demo_14",
+   "goal_5/demo_29",
+   "goal_5/demo_3",
+   "goal_5/demo_48",
+   "goal_5/demo_9"
+  ],
+  "6": [
+   "goal_6/demo_18",
+   "goal_6/demo_37",
+   "goal_6/demo_39",
+   "goal_6/demo_6"
+  ],
+  "7": [
+   "goal_7/demo_19",
+   "goal_7/demo_24",
+   "goal_7/demo_29",
+   "goal_7/demo_42"
+  ],
+  "8": [
+   "goal_8/demo_12",
+   "goal_8/demo_24",
+   "goal_8/demo_43",
+   "goal_8/demo_8"
+  ],
+  "9": [
+   "goal_9/demo_11",
+   "goal_9/demo_2",
+   "goal_9/demo_23",
+   "goal_9/demo_4",
+   "goal_9/demo_47"
+  ]
+ },
+ "image_sha256": {
+  "0:1": {
+   "agent_image": "fea4e185ad5edcafedc0b55b64eeb60858c4fcc4b7760cd92bb2d80872827e65",
+   "wrist_image": "aecde4b5145d847982ea6bf50518521e19bd28527f5c18c3d2b83664a3b0b3da"
+  },
+  "0:2": {
+   "agent_image": "0c69fd263522b43c1c4607906395af115faa789d7235e021da6d5bc17caa4e4a",
+   "wrist_image": "1119250825b22edc0b2b78a0332278c77f2a998af9d8690e2d6bf78a05129352"
+  },
+  "0:3": {
+   "agent_image": "cdf219ca2fdd053212fce9d990cc96f2414daea87baf8ade3dc8bea048edab14",
+   "wrist_image": "f95330aa5e5baa78bf98f9fad289464700a234e45e24b30adc04a02ad0a7d7c4"
+  },
+  "0:4": {
+   "agent_image": "96f1c7b9acba81ccce34d83663bd65b2781e782333b4dfb1b80d6ea7dbc47886",
+   "wrist_image": "b5db3ff644258455a110403c348a85ea5989df0c4dbaa8d09c8927b06e8a3cb1"
+  },
+  "0:5": {
+   "agent_image": "d0dacc7f00318e39759425e283e7ff39b33d1b1fc2c7ad1065de460b921acc95",
+   "wrist_image": "4adb55d28782833c9df83465f3276022fd3546592eabecd67f4c8bd800ebe161"
+  },
+  "1:1": {
+   "agent_image": "e3450d620d2ace6853fc57d62524386749dee94ea3086eb3364d249bef3ad044",
+   "wrist_image": "33b93bb857c90a200270c46c3ae5fa02ea0fd5af52cda253d6c29b3879fa72f9"
+  },
+  "1:2": {
+   "agent_image": "2b2113d4f1e7c58e9355c378c8572d98a6119a0bdcab08cf329ca446b06dc2bb",
+   "wrist_image": "2065c1af7c1c9be7e09dd4fccfc6185f08821a43b7c406180a4bedcc8c2e1b64"
+  },
+  "1:3": {
+   "agent_image": "b2363edf32487963f340660b1abe86ccfc2596d3c14049a97b130da21a83c149",
+   "wrist_image": "800c6d8a3d230081a043aa26cd8fd8b903859e245b2a97b4aa8a7af35637a112"
+  },
+  "1:4": {
+   "agent_image": "381ca6b236c4c2ff9d9c8729c31c034757d2e9b86deb41014410b20cc917b526",
+   "wrist_image": "a8028cca864dd5c31ab8e14a95b9737cf85d79f846d6b2a1ced023a293096407"
+  },
+  "1:5": {
+   "agent_image": "e60b6a9d65f57cc0c10c144d48c73d5e001279d0278e829b5d7c7d87f8dcfcf1",
+   "wrist_image": "b62a46e0f75022313f6c16baf7a93884000b9939651859272fdbd7d5a7f8e878"
+  },
+  "2:1": {
+   "agent_image": "b7b1ae9e5d287890143b7753aa7c07dedbff02e9d67e2ec7b61ec3d7e5fc6a4f",
+   "wrist_image": "f63d5e51d3126036dfb2030420b2f3d2282fc189355dd73b93ddeccc325c26e3"
+  },
+  "2:2": {
+   "agent_image": "83ade6bcdebc1991f4b11b6eb535ddd1ad057d218369f81dfdad5d40308e3bfc",
+   "wrist_image": "102253c2cfa803d9b7c8a30d3346ca0340ed0898cf9ef679d1f301aab1e834e2"
+  },
+  "2:3": {
+   "agent_image": "a0be3d751cf8822dd29c608980bb6469593a776b25f40f117bffbea20bb1614b",
+   "wrist_image": "15c2e16ff0ec9a6838f1a23a71984a8238b19adb0cdd137941a3013562834b7d"
+  },
+  "2:4": {
+   "agent_image": "7a95eba146ff97a341e34db352cf2e76cfccfa9bd5f5bc306e64ef977a1e75fa",
+   "wrist_image": "012e3bbfab489d3b4ab64b11ed975c6f4723b59c481f24ed9c7ec0f42aad4545"
+  },
+  "2:5": {
+   "agent_image": "ac301f7a6ea87f3dd50776d44a3a2da7cff0d5ef8671b3640628cd62bcc74e0e",
+   "wrist_image": "c089a5fe2aecce043b8cef7f46a824a4923961e8b47d2d0dcb3223232371c2e5"
+  },
+  "3:1": {
+   "agent_image": "c59e9a5a634304cd6d6adabf488cc51faecf68ce4049f15c008f24f272b76315",
+   "wrist_image": "7bc8dc59ac1d8e04aa672fb0c585043bca22f0fc412250f6967c800dcd527056"
+  },
+  "3:2": {
+   "agent_image": "1bd9f88f80395f2d1acde2a772a9e515cc8c34795a55ee87a3dba5c75e2459f4",
+   "wrist_image": "ff849c497b04ad230a5d7f6810215add47f26d6db34ddb32e37a4fc3a97aeca6"
+  },
+  "3:3": {
+   "agent_image": "e5e504e9dbf84605452fe5e91f403b749fff4f809635698dee5e6f8b5823693a",
+   "wrist_image": "603e4335af07670389a893c4b75f6417ee129aba4fd028166753b034e5883f68"
+  },
+  "3:4": {
+   "agent_image": "6350d0c2bacc10972dc702292e49d42e06de5f09176e6b6ad7ea0ad2065cfc6d",
+   "wrist_image": "bd522ad8ca926567bbfd6aca52caf20c1aee36a2f63990925f364f7b97ad07cd"
+  },
+  "3:5": {
+   "agent_image": "962b59cb8be3deb834fbf1a8266aa967739febdb652924254b67faa9ceede5c8",
+   "wrist_image": "aeff0a06d91f76ad9f447963314411dddb7012bae2cd448f1122c51236a2e142"
+  },
+  "4:1": {
+   "agent_image": "67c84fcbe0a7fc54cb095fa12e90f9b421601b0bdd1e369c97b54f8151ef53e1",
+   "wrist_image": "406f84cef79d30ed622944da1878e6bd4739eafa3b5f97d01050c9b976ece443"
+  },
+  "4:2": {
+   "agent_image": "3ae1669af546c9b5ba72c723e9be21580ed5de9e6f5d94abf10f969d25820288",
+   "wrist_image": "37c8802b9b0a8ecded5d256b78cb90520ed16411016bc6552c74aea790f92cd6"
+  },
+  "4:3": {
+   "agent_image": "3f5dd80d96dfe363772e032b992e07137d5d34f149ab19afca0533d9f05735ab",
+   "wrist_image": "5e0fc18cceda4516d39f58121473ed8560b871c5ba4b4dc73cf6a19ac78e13e2"
+  },
+  "4:4": {
+   "agent_image": "e89a8780b03b85415b40df5eef5888d4ead2c6f7f4d2fe7f82b38323fec95fd8",
+   "wrist_image": "f5b70ede0a7de185ae7cb99a5deaba4f5cedd0345452fad83ae7089c5c5d87b3"
+  },
+  "4:5": {
+   "agent_image": "7d79fc213d572458478f946d6f9c6ad12c402c4c946492ea452c18d3a95509a9",
+   "wrist_image": "f00f51985d5e65cd01c3271d8bba227aa09326b76178d6c8c5b0451be264177b"
+  },
+  "5:1": {
+   "agent_image": "547491fcb64c4fb841022f11bf1096b3918373406c684cfdcd606b7c363a7ad2",
+   "wrist_image": "c1f6d2179254225e7921c5a7b7a43384e4d5ad87a4632a57611df66b851687e5"
+  },
+  "5:2": {
+   "agent_image": "e8d807c2f0033248eef1c7156058d22993847e1f6f6aac71ca5d60c016bc32b5",
+   "wrist_image": "a67b15c9d19ecfd80c01a9a8c3e6ee0e6b4ed1a755620771016f9513d36085d7"
+  },
+  "5:3": {
+   "agent_image": "b9476b340bdca0b64f7aa118eb8e23d97d5b835c48d2f373e85d62c58f0d502e",
+   "wrist_image": "24736ed788bd07a0c0c0c515c41958623ce8facfc2ee1e194907050a50ec3479"
+  },
+  "5:4": {
+   "agent_image": "fbc09862ec166c2fa41ad382e71998789ab987957d8942226e66a57d2592d601",
+   "wrist_image": "5cf798ce9b27b01c7e8b2bf90831478823f128a01c54e961f5bc0cadd1851763"
+  },
+  "5:5": {
+   "agent_image": "fa097f9b44bf633e9a2ad03094ecde97e983d16e055570bae83b44667792ee09",
+   "wrist_image": "811ea4037126e8c52192a49ff694971bfb397fddc424cf7405a20e18d407cfb4"
+  },
+  "6:1": {
+   "agent_image": "271f12e7c16723bab081557e64e50a3b3e707f6991f577a53b9c7cadb1bff16d",
+   "wrist_image": "8a968d486f93c90d1a5ff2497faf4736817eb70fc814bb2f3b4c8fb5e579b2ea"
+  },
+  "6:2": {
+   "agent_image": "00434065f3615c963af205dc8c7e45e4b7f30ee3b5ac58bed278411bf13bc3ed",
+   "wrist_image": "4d844b56a6ef2f8d39328ea44c92ff60d4b0bf6d05c64ff0293b6bbaa001a389"
+  },
+  "6:3": {
+   "agent_image": "6f1e48acd4afe69711677cf7801155cd7b407a89b27689f7ed4ce9fa78834528",
+   "wrist_image": "04ee23deb00fd5a0674982e1e6844c943c60547798a4e268f547ec597632ceec"
+  },
+  "6:4": {
+   "agent_image": "b83180b331d77f5084da5c90340f835aabd46f2a300a7a40356fd45526c1c632",
+   "wrist_image": "0bfe52a0e613917039b868250f7aa1b2af684b3d0ac55571f8ecec5318ae24d8"
+  },
+  "6:5": {
+   "agent_image": "1976969de4ce628e44495626fdc31ee051cda887ed042513ee7595d3777f59f9",
+   "wrist_image": "7188eccfa63b8cb97224520d51fd6b6260a04532d78d8452ebab2fefbe84415f"
+  },
+  "7:1": {
+   "agent_image": "98a4b0b9b865224629718d2f234462d58bcbdaca056fb811021d2ff8291a08e7",
+   "wrist_image": "e08f24ce1c6c8054459ca15fb51ba1a43c5f8af628a1ef06f31fe390952a776f"
+  },
+  "7:2": {
+   "agent_image": "23164d109aa7c0615caebfaf017f2f7bb64676a7ebc8143715be2473c8dde1ef",
+   "wrist_image": "4978dac00b732293cd4208d5eb16ed38597d6a09774d38cf5339c32873230a36"
+  },
+  "7:3": {
+   "agent_image": "a1b4eed5d5b573e4ae07c24e2dadaad75db2b143256cd65e330625491ab56aa7",
+   "wrist_image": "3e8567912486df2244a3888f7599464a48adf2d1cc6508cf7ef8362a3e81389e"
+  },
+  "7:4": {
+   "agent_image": "b6017de8ad50cfcf4f0711da73fe195b7b83a1e940533f4c3711f1f88d24078d",
+   "wrist_image": "fdaa3cf36c649bf2da99d8bc2bd9e5ec72c26db30811f841a89407086077469f"
+  },
+  "7:5": {
+   "agent_image": "dc801a966f72c4fae04ae122247996bde312d70992a5f943583a64943817e993",
+   "wrist_image": "5123c6a0434b7896cf261f2f4322771441377033198fe2e9663732893488032d"
+  },
+  "8:1": {
+   "agent_image": "6891d5f81df81dc941e08c33e85643b2df2b4a07fccbaa56c65557a5012e1284",
+   "wrist_image": "349503c5ff38f13d9f605ab97d1ca0865c978109a851cefe33b22dc6685fe4c5"
+  },
+  "8:2": {
+   "agent_image": "129fc470a01f705520bfdbdbade1a8cb925a3f94b07df11b5af2f6d3e9becef4",
+   "wrist_image": "4fd5b1cc4dc185cd1c2a0f1e5d96d34b31658d915c552e7e5acdf51ffc32d1ea"
+  },
+  "8:3": {
+   "agent_image": "970ddc11f60fac5c2ac4faa2ef28aa19ceb5b9396171c3a676b544d9146b4963",
+   "wrist_image": "7810edb51eb85bb6e807527a82b4f864b809abdaa9737d41b334125b02978edb"
+  },
+  "8:4": {
+   "agent_image": "19ab7f6ad9c6c733b7728d6855f2253a14c57940ceb4a0f2c2eb534e4ea4a70c",
+   "wrist_image": "148c0dec6e57769ddbce5fad6077c544c814bd53b203bbda653fbbf11b872141"
+  },
+  "8:5": {
+   "agent_image": "ce23009087d0751d98daa2b81e9cb0f185a9e751467ed35d70b97ef375392d17",
+   "wrist_image": "800bc6645efe5ea6bca8120e54db6773c915778d3177701067e26e38c6366fb2"
+  },
+  "9:1": {
+   "agent_image": "10244d296b1ae50a8692e9ee975c8fd3a43faab629367717c20b2f527e3ff417",
+   "wrist_image": "edaa662a3b1f0c3f30cd9a92347c5dfdfe3fc6d88362f42e93b659d84e7a0722"
+  },
+  "9:2": {
+   "agent_image": "709e9ff523f6ef87fcb72ae969fb7dc56668a62fa6c01fbc3a0d67d730bc360e",
+   "wrist_image": "3d95865aa2a9ff4b54e30042d1c97930c840d0ef5cc4c46aa599721da12e1dbc"
+  },
+  "9:3": {
+   "agent_image": "ff6fe25d1ea6b0266dcbf4d933d092ac6e5d0dd2e90fbd76e6407f2a8826ee2b",
+   "wrist_image": "94293881d4282c2bb1ee372461968217ecc6fbcfae74661f993151d96d42643c"
+  },
+  "9:4": {
+   "agent_image": "28a23017f89a6b452911aa8ea7edab8ea1b0f7ed32b3caf9f5eca8e29c64fecf",
+   "wrist_image": "91253049208509fdd02b1f9e52dafc0e0ab9e700a15213a9ce708a8dde2a8306"
+  },
+  "9:5": {
+   "agent_image": "dc1e02f76e51f0bd430bc113d2cc2e378474d20e74770a71ad148963512b3a45",
+   "wrist_image": "499ffc3d68830a4a5335d80813fa8fc4a2c6f73f7e6f45465d8e52f58163b78d"
+  }
+ },
+ "selection": {
+  "0": {
+   "1": {
+    "agent_image": "images/goal_0_demo_18_frame_0023_agent.jpg",
+    "episode": "goal_0/demo_18",
+    "progress": 9.94,
+    "sample_id": "goal_0_demo_18_frame_0023",
+    "source_demo": "demo_18",
+    "source_frame": 23,
+    "wrist_image": "images/goal_0_demo_18_frame_0023_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_0_demo_18_frame_0068_agent.jpg",
+    "episode": "goal_0/demo_18",
+    "progress": 29.88,
+    "sample_id": "goal_0_demo_18_frame_0068",
+    "source_demo": "demo_18",
+    "source_frame": 68,
+    "wrist_image": "images/goal_0_demo_18_frame_0068_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_0_demo_3_frame_0106_agent.jpg",
+    "episode": "goal_0/demo_3",
+    "progress": 50.05,
+    "sample_id": "goal_0_demo_3_frame_0106",
+    "source_demo": "demo_3",
+    "source_frame": 106,
+    "wrist_image": "images/goal_0_demo_3_frame_0106_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_0_demo_18_frame_0107_agent.jpg",
+    "episode": "goal_0/demo_18",
+    "progress": 69.86,
+    "sample_id": "goal_0_demo_18_frame_0107",
+    "source_demo": "demo_18",
+    "source_frame": 107,
+    "wrist_image": "images/goal_0_demo_18_frame_0107_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_0_demo_8_frame_0113_agent.jpg",
+    "episode": "goal_0/demo_8",
+    "progress": 89.56,
+    "sample_id": "goal_0_demo_8_frame_0113",
+    "source_demo": "demo_8",
+    "source_frame": 113,
+    "wrist_image": "images/goal_0_demo_8_frame_0113_wrist.jpg"
+   }
+  },
+  "1": {
+   "1": {
+    "agent_image": "images/goal_1_demo_16_frame_0020_agent.jpg",
+    "episode": "goal_1/demo_16",
+    "progress": 10.01,
+    "sample_id": "goal_1_demo_16_frame_0020",
+    "source_demo": "demo_16",
+    "source_frame": 20,
+    "wrist_image": "images/goal_1_demo_16_frame_0020_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_1_demo_1_frame_0032_agent.jpg",
+    "episode": "goal_1/demo_1",
+    "progress": 30.04,
+    "sample_id": "goal_1_demo_1_frame_0032",
+    "source_demo": "demo_1",
+    "source_frame": 32,
+    "wrist_image": "images/goal_1_demo_1_frame_0032_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_1_demo_6_frame_0058_agent.jpg",
+    "episode": "goal_1/demo_6",
+    "progress": 49.98,
+    "sample_id": "goal_1_demo_6_frame_0058",
+    "source_demo": "demo_6",
+    "source_frame": 58,
+    "wrist_image": "images/goal_1_demo_6_frame_0058_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_1_demo_11_frame_0064_agent.jpg",
+    "episode": "goal_1/demo_11",
+    "progress": 70.02,
+    "sample_id": "goal_1_demo_11_frame_0064",
+    "source_demo": "demo_11",
+    "source_frame": 64,
+    "wrist_image": "images/goal_1_demo_11_frame_0064_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_1_demo_16_frame_0078_agent.jpg",
+    "episode": "goal_1/demo_16",
+    "progress": 89.87,
+    "sample_id": "goal_1_demo_16_frame_0078",
+    "source_demo": "demo_16",
+    "source_frame": 78,
+    "wrist_image": "images/goal_1_demo_16_frame_0078_wrist.jpg"
+   }
+  },
+  "2": {
+   "1": {
+    "agent_image": "images/goal_2_demo_42_frame_0024_agent.jpg",
+    "episode": "goal_2/demo_42",
+    "progress": 10.02,
+    "sample_id": "goal_2_demo_42_frame_0024",
+    "source_demo": "demo_42",
+    "source_frame": 24,
+    "wrist_image": "images/goal_2_demo_42_frame_0024_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_2_demo_47_frame_0028_agent.jpg",
+    "episode": "goal_2/demo_47",
+    "progress": 30.27,
+    "sample_id": "goal_2_demo_47_frame_0028",
+    "source_demo": "demo_47",
+    "source_frame": 28,
+    "wrist_image": "images/goal_2_demo_47_frame_0028_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_2_demo_36_frame_0048_agent.jpg",
+    "episode": "goal_2/demo_36",
+    "progress": 48.88,
+    "sample_id": "goal_2_demo_36_frame_0048",
+    "source_demo": "demo_36",
+    "source_frame": 48,
+    "wrist_image": "images/goal_2_demo_36_frame_0048_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_2_demo_42_frame_0086_agent.jpg",
+    "episode": "goal_2/demo_42",
+    "progress": 69.83,
+    "sample_id": "goal_2_demo_42_frame_0086",
+    "source_demo": "demo_42",
+    "source_frame": 86,
+    "wrist_image": "images/goal_2_demo_42_frame_0086_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_2_demo_12_frame_0073_agent.jpg",
+    "episode": "goal_2/demo_12",
+    "progress": 89.95,
+    "sample_id": "goal_2_demo_12_frame_0073",
+    "source_demo": "demo_12",
+    "source_frame": 73,
+    "wrist_image": "images/goal_2_demo_12_frame_0073_wrist.jpg"
+   }
+  },
+  "3": {
+   "1": {
+    "agent_image": "images/goal_3_demo_17_frame_0014_agent.jpg",
+    "episode": "goal_3/demo_17",
+    "progress": 9.99,
+    "sample_id": "goal_3_demo_17_frame_0014",
+    "source_demo": "demo_17",
+    "source_frame": 14,
+    "wrist_image": "images/goal_3_demo_17_frame_0014_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_3_demo_33_frame_0051_agent.jpg",
+    "episode": "goal_3/demo_33",
+    "progress": 29.72,
+    "sample_id": "goal_3_demo_33_frame_0051",
+    "source_demo": "demo_33",
+    "source_frame": 51,
+    "wrist_image": "images/goal_3_demo_33_frame_0051_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_3_demo_17_frame_0103_agent.jpg",
+    "episode": "goal_3/demo_17",
+    "progress": 50.0,
+    "sample_id": "goal_3_demo_17_frame_0103",
+    "source_demo": "demo_17",
+    "source_frame": 103,
+    "wrist_image": "images/goal_3_demo_17_frame_0103_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_3_demo_33_frame_0172_agent.jpg",
+    "episode": "goal_3/demo_33",
+    "progress": 69.68,
+    "sample_id": "goal_3_demo_33_frame_0172",
+    "source_demo": "demo_33",
+    "source_frame": 172,
+    "wrist_image": "images/goal_3_demo_33_frame_0172_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_3_demo_27_frame_0171_agent.jpg",
+    "episode": "goal_3/demo_27",
+    "progress": 89.86,
+    "sample_id": "goal_3_demo_27_frame_0171",
+    "source_demo": "demo_27",
+    "source_frame": 171,
+    "wrist_image": "images/goal_3_demo_27_frame_0171_wrist.jpg"
+   }
+  },
+  "4": {
+   "1": {
+    "agent_image": "images/goal_4_demo_11_frame_0015_agent.jpg",
+    "episode": "goal_4/demo_11",
+    "progress": 10.09,
+    "sample_id": "goal_4_demo_11_frame_0015",
+    "source_demo": "demo_11",
+    "source_frame": 15,
+    "wrist_image": "images/goal_4_demo_11_frame_0015_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_4_demo_27_frame_0025_agent.jpg",
+    "episode": "goal_4/demo_27",
+    "progress": 29.99,
+    "sample_id": "goal_4_demo_27_frame_0025",
+    "source_demo": "demo_27",
+    "source_frame": 25,
+    "wrist_image": "images/goal_4_demo_27_frame_0025_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_4_demo_26_frame_0043_agent.jpg",
+    "episode": "goal_4/demo_26",
+    "progress": 50.0,
+    "sample_id": "goal_4_demo_26_frame_0043",
+    "source_demo": "demo_26",
+    "source_frame": 43,
+    "wrist_image": "images/goal_4_demo_26_frame_0043_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_4_demo_28_frame_0055_agent.jpg",
+    "episode": "goal_4/demo_28",
+    "progress": 70.03,
+    "sample_id": "goal_4_demo_28_frame_0055",
+    "source_demo": "demo_28",
+    "source_frame": 55,
+    "wrist_image": "images/goal_4_demo_28_frame_0055_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_4_demo_44_frame_0069_agent.jpg",
+    "episode": "goal_4/demo_44",
+    "progress": 90.02,
+    "sample_id": "goal_4_demo_44_frame_0069",
+    "source_demo": "demo_44",
+    "source_frame": 69,
+    "wrist_image": "images/goal_4_demo_44_frame_0069_wrist.jpg"
+   }
+  },
+  "5": {
+   "1": {
+    "agent_image": "images/goal_5_demo_9_frame_0012_agent.jpg",
+    "episode": "goal_5/demo_9",
+    "progress": 9.97,
+    "sample_id": "goal_5_demo_9_frame_0012",
+    "source_demo": "demo_9",
+    "source_frame": 12,
+    "wrist_image": "images/goal_5_demo_9_frame_0012_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_5_demo_29_frame_0036_agent.jpg",
+    "episode": "goal_5/demo_29",
+    "progress": 29.85,
+    "sample_id": "goal_5_demo_29_frame_0036",
+    "source_demo": "demo_29",
+    "source_frame": 36,
+    "wrist_image": "images/goal_5_demo_29_frame_0036_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_5_demo_48_frame_0068_agent.jpg",
+    "episode": "goal_5/demo_48",
+    "progress": 50.08,
+    "sample_id": "goal_5_demo_48_frame_0068",
+    "source_demo": "demo_48",
+    "source_frame": 68,
+    "wrist_image": "images/goal_5_demo_48_frame_0068_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_5_demo_3_frame_0108_agent.jpg",
+    "episode": "goal_5/demo_3",
+    "progress": 69.71,
+    "sample_id": "goal_5_demo_3_frame_0108",
+    "source_demo": "demo_3",
+    "source_frame": 108,
+    "wrist_image": "images/goal_5_demo_3_frame_0108_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_5_demo_14_frame_0112_agent.jpg",
+    "episode": "goal_5/demo_14",
+    "progress": 90.12,
+    "sample_id": "goal_5_demo_14_frame_0112",
+    "source_demo": "demo_14",
+    "source_frame": 112,
+    "wrist_image": "images/goal_5_demo_14_frame_0112_wrist.jpg"
+   }
+  },
+  "6": {
+   "1": {
+    "agent_image": "images/goal_6_demo_18_frame_0016_agent.jpg",
+    "episode": "goal_6/demo_18",
+    "progress": 10.08,
+    "sample_id": "goal_6_demo_18_frame_0016",
+    "source_demo": "demo_18",
+    "source_frame": 16,
+    "wrist_image": "images/goal_6_demo_18_frame_0016_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_6_demo_39_frame_0032_agent.jpg",
+    "episode": "goal_6/demo_39",
+    "progress": 30.08,
+    "sample_id": "goal_6_demo_39_frame_0032",
+    "source_demo": "demo_39",
+    "source_frame": 32,
+    "wrist_image": "images/goal_6_demo_39_frame_0032_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_6_demo_6_frame_0052_agent.jpg",
+    "episode": "goal_6/demo_6",
+    "progress": 49.52,
+    "sample_id": "goal_6_demo_6_frame_0052",
+    "source_demo": "demo_6",
+    "source_frame": 52,
+    "wrist_image": "images/goal_6_demo_6_frame_0052_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_6_demo_18_frame_0063_agent.jpg",
+    "episode": "goal_6/demo_18",
+    "progress": 61.2,
+    "sample_id": "goal_6_demo_18_frame_0063",
+    "source_demo": "demo_18",
+    "source_frame": 63,
+    "wrist_image": "images/goal_6_demo_18_frame_0063_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_6_demo_37_frame_0080_agent.jpg",
+    "episode": "goal_6/demo_37",
+    "progress": 90.04,
+    "sample_id": "goal_6_demo_37_frame_0080",
+    "source_demo": "demo_37",
+    "source_frame": 80,
+    "wrist_image": "images/goal_6_demo_37_frame_0080_wrist.jpg"
+   }
+  },
+  "7": {
+   "1": {
+    "agent_image": "images/goal_7_demo_29_frame_0024_agent.jpg",
+    "episode": "goal_7/demo_29",
+    "progress": 9.93,
+    "sample_id": "goal_7_demo_29_frame_0024",
+    "source_demo": "demo_29",
+    "source_frame": 24,
+    "wrist_image": "images/goal_7_demo_29_frame_0024_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_7_demo_19_frame_0032_agent.jpg",
+    "episode": "goal_7/demo_19",
+    "progress": 30.11,
+    "sample_id": "goal_7_demo_19_frame_0032",
+    "source_demo": "demo_19",
+    "source_frame": 32,
+    "wrist_image": "images/goal_7_demo_19_frame_0032_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_7_demo_24_frame_0064_agent.jpg",
+    "episode": "goal_7/demo_24",
+    "progress": 49.96,
+    "sample_id": "goal_7_demo_24_frame_0064",
+    "source_demo": "demo_24",
+    "source_frame": 64,
+    "wrist_image": "images/goal_7_demo_24_frame_0064_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_7_demo_42_frame_0072_agent.jpg",
+    "episode": "goal_7/demo_42",
+    "progress": 69.91,
+    "sample_id": "goal_7_demo_42_frame_0072",
+    "source_demo": "demo_42",
+    "source_frame": 72,
+    "wrist_image": "images/goal_7_demo_42_frame_0072_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_7_demo_24_frame_0084_agent.jpg",
+    "episode": "goal_7/demo_24",
+    "progress": 90.13,
+    "sample_id": "goal_7_demo_24_frame_0084",
+    "source_demo": "demo_24",
+    "source_frame": 84,
+    "wrist_image": "images/goal_7_demo_24_frame_0084_wrist.jpg"
+   }
+  },
+  "8": {
+   "1": {
+    "agent_image": "images/goal_8_demo_24_frame_0016_agent.jpg",
+    "episode": "goal_8/demo_24",
+    "progress": 10.02,
+    "sample_id": "goal_8_demo_24_frame_0016",
+    "source_demo": "demo_24",
+    "source_frame": 16,
+    "wrist_image": "images/goal_8_demo_24_frame_0016_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_8_demo_12_frame_0032_agent.jpg",
+    "episode": "goal_8/demo_12",
+    "progress": 29.94,
+    "sample_id": "goal_8_demo_12_frame_0032",
+    "source_demo": "demo_12",
+    "source_frame": 32,
+    "wrist_image": "images/goal_8_demo_12_frame_0032_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_8_demo_8_frame_0048_agent.jpg",
+    "episode": "goal_8/demo_8",
+    "progress": 50.14,
+    "sample_id": "goal_8_demo_8_frame_0048",
+    "source_demo": "demo_8",
+    "source_frame": 48,
+    "wrist_image": "images/goal_8_demo_8_frame_0048_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_8_demo_8_frame_0050_agent.jpg",
+    "episode": "goal_8/demo_8",
+    "progress": 60.0,
+    "sample_id": "goal_8_demo_8_frame_0050",
+    "source_demo": "demo_8",
+    "source_frame": 50,
+    "wrist_image": "images/goal_8_demo_8_frame_0050_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_8_demo_43_frame_0112_agent.jpg",
+    "episode": "goal_8/demo_43",
+    "progress": 90.01,
+    "sample_id": "goal_8_demo_43_frame_0112",
+    "source_demo": "demo_43",
+    "source_frame": 112,
+    "wrist_image": "images/goal_8_demo_43_frame_0112_wrist.jpg"
+   }
+  },
+  "9": {
+   "1": {
+    "agent_image": "images/goal_9_demo_2_frame_0036_agent.jpg",
+    "episode": "goal_9/demo_2",
+    "progress": 9.91,
+    "sample_id": "goal_9_demo_2_frame_0036",
+    "source_demo": "demo_2",
+    "source_frame": 36,
+    "wrist_image": "images/goal_9_demo_2_frame_0036_wrist.jpg"
+   },
+   "2": {
+    "agent_image": "images/goal_9_demo_11_frame_0060_agent.jpg",
+    "episode": "goal_9/demo_11",
+    "progress": 30.1,
+    "sample_id": "goal_9_demo_11_frame_0060",
+    "source_demo": "demo_11",
+    "source_frame": 60,
+    "wrist_image": "images/goal_9_demo_11_frame_0060_wrist.jpg"
+   },
+   "3": {
+    "agent_image": "images/goal_9_demo_4_frame_0080_agent.jpg",
+    "episode": "goal_9/demo_4",
+    "progress": 48.82,
+    "sample_id": "goal_9_demo_4_frame_0080",
+    "source_demo": "demo_4",
+    "source_frame": 80,
+    "wrist_image": "images/goal_9_demo_4_frame_0080_wrist.jpg"
+   },
+   "4": {
+    "agent_image": "images/goal_9_demo_23_frame_0132_agent.jpg",
+    "episode": "goal_9/demo_23",
+    "progress": 70.04,
+    "sample_id": "goal_9_demo_23_frame_0132",
+    "source_demo": "demo_23",
+    "source_frame": 132,
+    "wrist_image": "images/goal_9_demo_23_frame_0132_wrist.jpg"
+   },
+   "5": {
+    "agent_image": "images/goal_9_demo_47_frame_0160_agent.jpg",
+    "episode": "goal_9/demo_47",
+    "progress": 94.85,
+    "sample_id": "goal_9_demo_47_frame_0160",
+    "source_demo": "demo_47",
+    "source_frame": 160,
+    "wrist_image": "images/goal_9_demo_47_frame_0160_wrist.jpg"
+   }
+  }
+ },
+ "status": "confirmed by user",
+ "suite": "libero_goal",
+ "texts_sha256": "873327f23077b7697bd2d3b3723c7b60eed045e7dd979121f6c2432554297b14"
+}

@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 3/9] experiment-configs
+
+Experiment configs for the task-6 replay comparison, continual stages and anchor runs
+---
+ .../cosmos_policy_experiment_configs.py       | 90 ++++++++++++++++++-
+ 1 file changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/cosmos_policy/config/experiment/cosmos_policy_experiment_configs.py b/cosmos_policy/config/experiment/cosmos_policy_experiment_configs.py
+index 80c0055..f3d7a95 100644
+--- a/cosmos_policy/config/experiment/cosmos_policy_experiment_configs.py
++++ b/cosmos_policy/config/experiment/cosmos_policy_experiment_configs.py
+@@ -85,6 +85,31 @@ libero_goal_suites_base_stage_task_dataset = L(LIBERODataset)(
+     gamma=0.99,
+ )
+ 
++libero_goal_task6_replay_comparison_dataset = L(LIBERODataset)(
++    data_dir=os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "libero_goal_regen"),
++    replay_data_dir="",
++    current_tasks_ids=get_replay_tasks("libero_goal", [6]),
++    replay_tasks=get_replay_tasks("libero_goal", [0, 1, 2, 3, 4, 5]),
++    max_replay_demos=400,
++    current_task_sampling_prob=None,
++    t5_text_embeddings_path=os.path.join(
++        BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "t5_embeddings.pkl"
++    ),
++    chunk_size=16,
++    use_image_aug=True,
++    use_wrist_images=True,
++    use_proprio=True,
++    normalize_proprio=True,
++    normalize_actions=True,
++    num_duplicates_per_image=4,
++    use_stronger_image_aug=True,
++    rollout_data_dir="",
++    demonstration_sampling_prob=1.0,
++    success_rollout_sampling_prob=1.0,
++    return_value_function_returns=True,
++    gamma=0.99,
++)
++
+ libero_goal_suites_cl_stage_task_dataset = L(LIBERODataset)(
+     data_dir=os.path.join(BASE_DATASETS_DIR, "LIBERO-Cosmos-Policy", "success_only", "libero_goal_regen"),
+     current_tasks_ids = get_replay_tasks("libero_goal", [7]),
+@@ -261,13 +286,16 @@ cosmos_predict2_2b_480p_libero_base_stage = LazyDict(
+             ),
+             run_validation=False,
+             logging_iter=5,
+-            max_iter=40000,
++            max_iter=10000,
++            grad_accum_iter=16,
+             straggler_detection=dict(
+                 enabled=False,
+             ),
+         ),
+         optimizer=dict(
+             lr=1e-4,
++            optim_type="adam",
++            weight_decay=0.0,
+         ),
+         scheduler=dict(
+             # LR decay for 30K steps in cycle #1, then decay by 5x and stay constant forever in cycle #2
+@@ -285,6 +313,7 @@ cosmos_predict2_2b_480p_libero_base_stage = LazyDict(
+                         dropout_rate=0.0,
+                     ),
+                 ),
++                net=dict(dropout=0.1),
+                 state_t=9,  # Latent temporal dim (blank, proprio, wrist, primary, action, future proprio, future wrist, future primary, value)
+                 min_num_conditional_frames=4,  # 1 blank, 3 conditioning (proprio, wrist, primary)
+                 max_num_conditional_frames=4,  # 1 blank, 3 conditioning (proprio, wrist, primary)
+@@ -341,7 +370,7 @@ cosmos_predict2_2b_480p_libero_base_stage = LazyDict(
+                 shuffle=True,
+                 seed=0,
+             ),
+-            batch_size=30,
++            batch_size=15,
+             drop_last=True,
+         ),
+         job=dict(
+@@ -352,6 +381,60 @@ cosmos_predict2_2b_480p_libero_base_stage = LazyDict(
+     )
+ )
+ 
++cosmos_predict2_2b_480p_libero_goal_task6_replay_comparison = LazyDict(
++    dict(
++        defaults=[
++            "/experiment/cosmos_predict2_2b_480p_libero_goal_base_stage",
++            "_self_",
++        ],
++        trainer=dict(
++            run_validation=False,
++            logging_iter=5,
++            max_iter=500,
++            grad_accum_iter=16,
++        ),
++        optimizer=dict(
++            lr=1e-4,
++            optim_type="adam",
++            weight_decay=0.0,
++        ),
++        scheduler=dict(
++            cycle_lengths=[30000, 100000000000000],
++            warm_up_steps=[50, 0],
++            f_start=[1e-6, 0.06],
++            f_max=[1.0, 0.06],
++            f_min=[0.3, 0.06],
++        ),
++        checkpoint=dict(
++            load_path=os.path.join(BASE_DATASETS_DIR, "../weights/Libero-goal/base-stage/model.pt"),
++            load_training_state=False,
++            strict_resume=False,
++            save_iter=100,
++            load_ema_to_reg=True,
++        ),
++        dataloader_train=L(DataLoader)(
++            num_workers=12,
++            persistent_workers=True,
++            pin_memory=True,
++            dataset=libero_goal_task6_replay_comparison_dataset,
++            sampler=L(DistributedSampler)(
++                dataset=libero_goal_task6_replay_comparison_dataset,
++                num_replicas=L(parallel_state.get_data_parallel_world_size)(),
++                rank=L(parallel_state.get_data_parallel_rank)(),
++                shuffle=True,
++                seed=0,
++            ),
++            batch_size=15,
++            drop_last=True,
++        ),
++        job=dict(
++            group="cosmos_v2_finetune",
++            name="cosmos_predict2_2b_480p_libero_goal_task6_replay_comparison",
++        ),
++        upload_reproducible_setup=False,
++    )
++)
++
+ cosmos_predict2_2b_480p_libero_cl_stage = LazyDict(
+     dict(
+         defaults=[
+@@ -439,7 +522,7 @@ cosmos_predict2_2b_480p_libero_cl_stage = LazyDict(
+             context_parallel_size=1,
+         ),
+         checkpoint=dict(
+-            load_path=get_checkpoint_path("/workspace/cosmos-policy/checkpoints/imaginaire4-output/cosmos_policy/cosmos_v2_finetune/cosmos_predict2_2b_480p_libero_goal_base_stage/iter_000007000"),
++            load_path="/workspace/cosmos-policy/checkpoints/imaginaire4-output/cosmos_policy/cosmos_v2_finetune/cosmos_predict2_2b_480p_libero_goal_base_stage/iter_000007000",
+             load_training_state=False,  # This means do not load train state from the base checkpoint above (load_path); but when resuming this job, will load train state
+             strict_resume=False,
+             save_iter=1000,
+@@ -815,6 +898,7 @@ def register_configs():
+         cosmos_predict2_2b_480p_libero,  # *** Main checkpoint ***
+         # LIBERO Base Stage
+         cosmos_predict2_2b_480p_libero_base_stage,
++        cosmos_predict2_2b_480p_libero_goal_task6_replay_comparison,
+         cosmos_predict2_2b_480p_libero_base_stage_inference_only,
+         # LIBERO CL Stage   
+         cosmos_predict2_2b_480p_libero_cl_stage,

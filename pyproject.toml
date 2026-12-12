@@ -1,0 +1,19 @@
+[project]
+name = "star-libero-long"
+version = "1.0.0"
+description = "Stage-anchored replay for continual world-action models on LIBERO-Long"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch", "h5py", "pillow"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

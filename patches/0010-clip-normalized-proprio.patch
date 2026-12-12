@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Thu, 8 Oct 2026 11:34:31 +0000
+Subject: [PATCH 10/10] clip-normalized-proprio
+
+Env-gated clip of normalized proprioception (COSMOS_POLICY_CLIP_NORMALIZED_PROPRIO=1) in the dataset rescaler and the
+evaluation/rollout rescaler; inert unless the launcher declares normalization policy clip (review 2026-10-08, defect 4).
+---
+ cosmos_policy/datasets/dataset_utils.py         | 8 ++++++++
+ cosmos_policy/experiments/robot/cosmos_utils.py | 5 +++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/cosmos_policy/datasets/dataset_utils.py b/cosmos_policy/datasets/dataset_utils.py
+index 99a7dd1..969636a 100644
+--- a/cosmos_policy/datasets/dataset_utils.py
++++ b/cosmos_policy/datasets/dataset_utils.py
+@@ -314,6 +314,14 @@ def rescale_episode_data(episode_data, dataset_stats, data_key, non_negative_onl
+     # Scale to [-scale_multiplier,+scale_multiplier] or [0,+scale_multiplier]
+     rescaled_arr = scale_multiplier * rescaled_arr
+ 
++    # wamreplay 2026-10-08 (review defect 4): tasks whose proprioception lies outside the frozen min/max (task 7: 71.5% of
++    # frames, normalized x down to -1.9) are otherwise fed unclipped. When the launcher declares the normalization policy
++    # "clip" it sets COSMOS_POLICY_CLIP_NORMALIZED_PROPRIO=1 and proprio-like keys are clipped to the nominal range here,
++    # in the evaluator (cosmos_utils.rescale_proprio) and in wamreplay's own normalizers, so train and eval agree.
++    if data_key in ("proprio", "future_proprio") and os.environ.get("COSMOS_POLICY_CLIP_NORMALIZED_PROPRIO") == "1":
++        low = 0.0 if non_negative_only else -scale_multiplier
++        rescaled_arr = np.clip(rescaled_arr, low, scale_multiplier)
++
+     return rescaled_arr
+ 
+ 
+diff --git a/cosmos_policy/experiments/robot/cosmos_utils.py b/cosmos_policy/experiments/robot/cosmos_utils.py
+index ee0e4a0..42d3171 100644
+--- a/cosmos_policy/experiments/robot/cosmos_utils.py
++++ b/cosmos_policy/experiments/robot/cosmos_utils.py
+@@ -808,6 +808,11 @@ def rescale_proprio(proprio, dataset_stats, non_negative_only=False, scale_multi
+         rescaled_arr = (arr - curr_min) / (curr_max - curr_min)
+     # Scale to [-scale_multiplier,+scale_multiplier] or [0,+scale_multiplier]
+     rescaled_arr = scale_multiplier * rescaled_arr
++    # wamreplay 2026-10-08 (review defect 4): same env-gated clip as datasets/dataset_utils.rescale_episode_data, so the
++    # policy sees at evaluation and rollout time what it saw in training under the "clip" normalization policy.
++    if os.environ.get("COSMOS_POLICY_CLIP_NORMALIZED_PROPRIO") == "1":
++        low = 0.0 if non_negative_only else -scale_multiplier
++        rescaled_arr = np.clip(rescaled_arr, low, scale_multiplier)
+     proprio = rescaled_arr
+     return proprio
+ 
+-- 
+2.34.1
+

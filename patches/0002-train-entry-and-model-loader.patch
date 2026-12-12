@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 2/9] train-entry-and-model-loader
+
+Training entry point (bootstrap sampler) and model loader (local DCP loading, post-load transform hook)
+---
+ .../_src/predict2/utils/model_loader.py       |  8 +-
+ cosmos_policy/scripts/train.py                | 76 +++++++++++++++++--
+ 2 files changed, 75 insertions(+), 9 deletions(-)
+
+diff --git a/cosmos_policy/_src/predict2/utils/model_loader.py b/cosmos_policy/_src/predict2/utils/model_loader.py
+index 5b8c909..c6977a2 100644
+--- a/cosmos_policy/_src/predict2/utils/model_loader.py
++++ b/cosmos_policy/_src/predict2/utils/model_loader.py
+@@ -215,7 +215,7 @@ def load_model_state_dict_from_checkpoint(
+ 
+     from cosmos_policy._src.imaginaire.utils.checkpoint_db import get_checkpoint_path
+ 
+-    load_from_local = True
++    load_from_local = checkpoint_format == "pt"
+     local_s3_ckpt_fp = get_checkpoint_path(cur_key_ckpt_full_path)
+ 
+     if SMOKE:
+@@ -356,7 +356,9 @@ def load_model_state_dict_from_checkpoint(
+     return model
+ 
+ 
+-def create_model_from_consolidated_checkpoint_with_fsdp(config: Config) -> ImaginaireModel:
++def create_model_from_consolidated_checkpoint_with_fsdp(
++    config: Config, post_load_transform=None
++) -> ImaginaireModel:
+     """
+     Instantiate a model, load weights from a consolidated checkpoint, and initialize FSDP if required.
+ 
+@@ -377,6 +379,8 @@ def create_model_from_consolidated_checkpoint_with_fsdp(config: Config) -> Imagi
+         s3_checkpoint_dir=config.checkpoint.load_path,
+         load_ema_to_reg=config.checkpoint.load_ema_to_reg,
+     )
++    if post_load_transform is not None:
++        post_load_transform(model)
+     # If FSDP is enabled, apply FSDP to the model.
+     if fsdp_shard_size > 1:
+         config.model.config.fsdp_shard_size = fsdp_shard_size
+diff --git a/cosmos_policy/scripts/train.py b/cosmos_policy/scripts/train.py
+index ec89b68..66f50e7 100644
+--- a/cosmos_policy/scripts/train.py
++++ b/cosmos_policy/scripts/train.py
+@@ -21,12 +21,14 @@ instead of using instantiate(), avoiding duplicate dataset creation.
+ """
+ 
+ import argparse
++import math
+ import os
+ import traceback
+ 
++import torch
+ from loguru import logger as logging
+ from megatron.core import parallel_state
+-from torch.utils.data import DataLoader, DistributedSampler
++from torch.utils.data import DataLoader, DistributedSampler, Sampler
+ 
+ from cosmos_policy._src.imaginaire.config import Config, load_config, pretty_print_overrides
+ from cosmos_policy._src.imaginaire.lazy_config import LazyConfig, instantiate
+@@ -34,6 +36,63 @@ from cosmos_policy._src.imaginaire.serialization import to_yaml
+ from cosmos_policy._src.imaginaire.utils import distributed
+ from cosmos_policy._src.imaginaire.utils.context_managers import data_loader_init, distributed_init, model_init
+ from cosmos_policy._src.imaginaire.utils.launch import log_reproducible_setup
++from cosmos_policy._src.predict2.utils.model_loader import create_model_from_consolidated_checkpoint_with_fsdp
++
++
++class _DistributedBootstrapSampler(Sampler[int]):
++    def __init__(self, dataset, replicas: int, rank: int, seed: int):
++        self.dataset = dataset
++        self.replicas = replicas
++        self.rank = rank
++        self.seed = seed
++        self.epoch = 0
++        self.num_samples = math.ceil(len(dataset) / replicas)
++
++    def __iter__(self):
++        generator = torch.Generator().manual_seed(self.seed + self.epoch)
++        draws = torch.randint(
++            len(self.dataset), (self.num_samples * self.replicas,), generator=generator
++        ).tolist()
++        return iter(draws[self.rank :: self.replicas])
++
++    def __len__(self):
++        return self.num_samples
++
++    def set_epoch(self, epoch: int):
++        self.epoch = epoch
++
++
++def _training_sampler(dataset, dataloader_config, replicas: int, rank: int, bootstrap: bool):
++    seed = int(dataloader_config.sampler.seed)
++    if bootstrap:
++        return _DistributedBootstrapSampler(dataset, replicas, rank, seed)
++    return DistributedSampler(dataset, num_replicas=replicas, rank=rank, shuffle=True, seed=seed)
++
++
++@torch.no_grad()
++def _perturb_trainable_weights(model, scale: float, seed: int) -> None:
++    if scale <= 0:
++        return
++    generators = {}
++    for parameter in model.parameters():
++        if not parameter.requires_grad or parameter.ndim <= 1:
++            continue
++        device = parameter.device
++        generator = generators.setdefault(device, torch.Generator(device=device).manual_seed(seed))
++        rms = parameter.detach().float().square().mean().sqrt()
++        noise = torch.randn(parameter.shape, device=device, dtype=torch.float32, generator=generator)
++        parameter.add_(noise.to(parameter.dtype), alpha=scale * rms.item())
++
++
++def _instantiate_training_model(config: Config, perturb_scale: float = 0.0, perturb_seed: int = 0):
++    if str(config.checkpoint.load_path).endswith(".pt"):
++        transform = None
++        if perturb_scale > 0:
++            transform = lambda model: _perturb_trainable_weights(model, perturb_scale, perturb_seed)
++        return create_model_from_consolidated_checkpoint_with_fsdp(config, post_load_transform=transform)
++    if perturb_scale > 0:
++        raise ValueError("Weight perturbation currently requires a consolidated .pt checkpoint")
++    return instantiate(config.model)
+ 
+ 
+ @logging.catch(reraise=True)
+@@ -53,7 +112,7 @@ def launch(config: Config, args: argparse.Namespace) -> None:
+     log_reproducible_setup(config, args)
+ 
+     with model_init():
+-        model = instantiate(config.model)
++        model = _instantiate_training_model(config, args.weight_perturb_scale, args.weight_perturb_seed)
+ 
+     # Create the dataloaders.
+     with data_loader_init():
+@@ -61,12 +120,12 @@ def launch(config: Config, args: argparse.Namespace) -> None:
+         # since it is difficult to set up the DistributedSampler without creating two duplicates of the dataset.
+         # We intentionally instantiate the dataloader on every process (rather than the rank 0 process only) to work with the DistributedSampler.
+         dataset = instantiate(config.dataloader_train.dataset)
+-        sampler = DistributedSampler(
+-            dataset=dataset,
+-            num_replicas=parallel_state.get_data_parallel_world_size(),
++        sampler = _training_sampler(
++            dataset,
++            config.dataloader_train,
++            replicas=parallel_state.get_data_parallel_world_size(),
+             rank=parallel_state.get_data_parallel_rank(),
+-            shuffle=True,
+-            seed=0,
++            bootstrap=args.bootstrap,
+         )
+         dataloader_train = DataLoader(
+             dataset=dataset,
+@@ -155,6 +214,9 @@ For python-based LazyConfig, use "path.key=value".
+         action="store_true",
+         help="Do a dry run without training. Useful for debugging the config.",
+     )
++    parser.add_argument("--bootstrap", action="store_true", help="Sample the training dataset with replacement.")
++    parser.add_argument("--weight-perturb-scale", type=float, default=0.0)
++    parser.add_argument("--weight-perturb-seed", type=int, default=0)
+     args = parser.parse_args()
+ 
+     config = load_config(args.config, args.opts, enable_one_logger=True)

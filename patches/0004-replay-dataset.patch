@@ -1,0 +1,373 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 4/9] replay-dataset
+
+Replay sampling and filtering in LIBERODataset (sparse synthetic replay, current/replay mix, teacher value targets)
+---
+ cosmos_policy/datasets/dataset_utils.py  |  16 +-
+ cosmos_policy/datasets/libero_dataset.py | 182 +++++++++++++++++++----
+ 2 files changed, 165 insertions(+), 33 deletions(-)
+
+diff --git a/cosmos_policy/datasets/dataset_utils.py b/cosmos_policy/datasets/dataset_utils.py
+index d3e8a80..99a7dd1 100644
+--- a/cosmos_policy/datasets/dataset_utils.py
++++ b/cosmos_policy/datasets/dataset_utils.py
+@@ -164,11 +164,13 @@ def decode_single_jpeg_frame(jpeg_bytes: np.ndarray) -> np.ndarray:
+     return np.array(img).astype(np.uint8)
+ 
+ 
+-def decode_jpeg_bytes_dataset(jpeg_ds) -> np.ndarray:
+-    """Decode a variable-length JPEG byte dataset (T,) → (T, H, W, 3) uint8."""
++def decode_jpeg_bytes_dataset(jpeg_ds, image_size: Optional[int] = None) -> np.ndarray:
++    """Decode JPEG bytes into a stack, optionally resizing every frame."""
+     frames = []
+     for jpeg_arr in jpeg_ds:
+         img = Image.open(io.BytesIO(jpeg_arr.tobytes()))
++        if image_size is not None:
++            img = img.resize((image_size, image_size), Image.Resampling.BILINEAR)
+         frames.append(np.array(img))
+     return np.stack(frames, axis=0).astype(np.uint8)
+ 
+@@ -391,11 +393,9 @@ def apply_image_aug(images: torch.Tensor, stronger: bool = False) -> torch.Tenso
+         ratio=(1.0, 1.0),  # Always maintain square aspect ratio
+     )
+ 
+-    # 2. Random rotation (only for stronger augmentations)
++    # 2. Gaussian blur (only for stronger augmentations)
+     if stronger:
+-        angle = torch.FloatTensor(1).uniform_(-5, 5).item()
+-    else:
+-        angle = 0.0  # No rotation in default aug pipeline
++        blur_sigma = torch.FloatTensor(1).uniform_(0.1, 2.0).item()
+ 
+     # 3. Color jitter – use wider ranges when `stronger` is True
+     if stronger:
+@@ -418,9 +418,9 @@ def apply_image_aug(images: torch.Tensor, stronger: bool = False) -> torch.Tenso
+         # 1. Apply random crop and resize back
+         img = F.resized_crop(img, i, j, h, w, size=[H, W], antialias=True)
+ 
+-        # 2. Apply random rotation (skip if angle == 0)
++        # 2. Apply Gaussian blur
+         if stronger:
+-            img = F.rotate(img, angle, expand=False)
++            img = F.gaussian_blur(img, kernel_size=5, sigma=blur_sigma)
+ 
+         # 3. Apply color jitter
+         img = F.adjust_brightness(img, brightness_factor)
+diff --git a/cosmos_policy/datasets/libero_dataset.py b/cosmos_policy/datasets/libero_dataset.py
+index ee544d4..c7ca94c 100644
+--- a/cosmos_policy/datasets/libero_dataset.py
++++ b/cosmos_policy/datasets/libero_dataset.py
+@@ -59,6 +59,26 @@ from cosmos_policy.utils.utils import duplicate_array
+ np.set_printoptions(precision=3, linewidth=np.inf)
+ 
+ 
++def validate_teacher_value_targets(values, num_steps: int, chunk_size: int) -> np.ndarray:
++    """Validate one raw teacher V(s, a, s') score per synthetic transition."""
++    targets = np.asarray(values, dtype=np.float32)
++    if chunk_size != 16 or num_steps <= chunk_size or (num_steps - 1) % chunk_size:
++        raise ValueError("teacher_value_targets require 16-action boundaries and 16*K+1 rows")
++    if targets.shape != ((num_steps - 1) // chunk_size,):
++        raise ValueError("teacher_value_targets must contain exactly K transition scores")
++    if not np.isfinite(targets).all() or np.any((targets < 0) | (targets > 1)):
++        raise ValueError("teacher_value_targets must be finite scores in [0, 1]")
++    return targets
++
++
++def teacher_value_returns(targets: np.ndarray, relative_step_idx: int, chunk_size: int) -> tuple[float, float]:
++    """Use transition k's score, with a clipped next-transition compatibility target."""
++    index = relative_step_idx // chunk_size
++    if relative_step_idx < 0 or relative_step_idx % chunk_size or index >= len(targets):
++        raise ValueError("teacher value samples require an eligible complete transition start")
++    return float(2 * targets[index] - 1), float(2 * targets[min(index + 1, len(targets) - 1)] - 1)
++
++
+ class LIBERODataset(Dataset):
+     def __init__(
+         self,
+@@ -86,6 +106,9 @@ class LIBERODataset(Dataset):
+         max_replay_demos: Optional[int] = None,
+         replay_tasks: Optional[Sequence[str]] = None,
+         current_tasks_ids: Optional[Sequence[int]] = None,
++        current_task_sampling_prob: Optional[float] = None,
++        synthetic_replay_value_sample_prob: float = 0.0,
++        real_demo_value_sample_prob: float = 0.0,
+     ):
+         """
+         Initialize LIBERO dataset for training.
+@@ -111,6 +134,10 @@ class LIBERODataset(Dataset):
+             treat_success_rollouts_as_demos (bool): If True, copy successful rollout episodes into demonstration dataset (self.data)
+             return_value_function_returns (bool): If True, returns value function returns for rollout episodes
+             gamma (float): Discount factor for value function returns
++            synthetic_replay_value_sample_prob (float): Dedicated synthetic value probability; opt-in
++                requires one raw teacher score per 16-action transition and preserves policy/dynamics sampling otherwise.
++            real_demo_value_sample_prob (float): Dedicated value probability for real demos, using their
++                existing normalized Monte Carlo returns; genuine rollout samples are unchanged.
+             include_only_task_instructions (Optional[Sequence[str]]): If set, load only demonstration HDF5s whose
+                 filename-derived instruction matches one of these strings (case- and surrounding-whitespace-insensitive),
+                 and only rollout episodes whose ``task_description`` attribute matches. When None, all tasks are kept.
+@@ -145,6 +172,19 @@ class LIBERODataset(Dataset):
+         self.return_value_function_returns = return_value_function_returns
+         self.gamma = gamma
+         self.current_tasks_ids = current_tasks_ids
++        if current_task_sampling_prob is not None and not 0.0 < current_task_sampling_prob < 1.0:
++            raise ValueError("current_task_sampling_prob must be strictly between 0 and 1")
++        self.current_task_sampling_prob = current_task_sampling_prob
++        for name, probability in (("synthetic_replay_value_sample_prob", synthetic_replay_value_sample_prob),
++                                  ("real_demo_value_sample_prob", real_demo_value_sample_prob)):
++            if not 0.0 <= probability < 1.0:
++                raise ValueError(f"{name} must be in [0, 1)")
++            if probability and not return_value_function_returns:
++                raise ValueError(f"{name} requires value returns")
++        if synthetic_replay_value_sample_prob and (not return_value_function_returns or chunk_size != 16):
++            raise ValueError("synthetic value replay requires value returns and 16-action chunks")
++        self.synthetic_replay_value_sample_prob = synthetic_replay_value_sample_prob
++        self.real_demo_value_sample_prob = real_demo_value_sample_prob
+     
+         if max_replay_demos is not None:
+             if not isinstance(max_replay_demos, int) or max_replay_demos < 1:
+@@ -254,6 +294,10 @@ class LIBERODataset(Dataset):
+         if self.demonstration_sampling_prob > 0:  # Only load demos if they are used
+             for file in tqdm(hdf5_files):
+                 with h5py.File(file, "r") as f:
++                    synthetic_teacher_rollout = bool(f.attrs.get("synthetic_teacher_rollout", False))
++                    value_targets_valid = bool(f.attrs.get("value_targets_valid", True))
++                    if synthetic_teacher_rollout and not value_targets_valid and self.synthetic_replay_value_sample_prob:
++                        raise ValueError("Synthetic replay without value labels cannot sample value supervision")
+                     # Get demo keys and sort them numerically ("demo_0", "demo_1", ...)
+                     demo_keys_list = list(f["data"].keys())
+                     sorted_demo_keys = sorted(demo_keys_list, key=lambda x: int(x.split("_")[1]))
+@@ -271,14 +315,18 @@ class LIBERODataset(Dataset):
+                         if "agentview_rgb" in obs_group:
+                             images = obs_group["agentview_rgb"][:]  # (T, H, W, 3) uint8
+                         elif "agentview_rgb_jpeg" in obs_group:
+-                            images = decode_jpeg_bytes_dataset(obs_group["agentview_rgb_jpeg"])
++                            images = decode_jpeg_bytes_dataset(
++                                obs_group["agentview_rgb_jpeg"], image_size=self.final_image_size
++                            )
+                         else:
+                             raise KeyError("Neither 'agentview_rgb' nor 'agentview_rgb_jpeg' found in HDF5 file.")
+                         # Wrist-mounted camera images
+                         if "eye_in_hand_rgb" in obs_group:
+                             wrist_images = obs_group["eye_in_hand_rgb"][:]
+                         elif "eye_in_hand_rgb_jpeg" in obs_group:
+-                            wrist_images = decode_jpeg_bytes_dataset(obs_group["eye_in_hand_rgb_jpeg"])
++                            wrist_images = decode_jpeg_bytes_dataset(
++                                obs_group["eye_in_hand_rgb_jpeg"], image_size=self.final_image_size
++                            )
+                         else:
+                             raise KeyError("Neither 'eye_in_hand_rgb' nor 'eye_in_hand_rgb_jpeg' found in HDF5 file.")
+                         # Actions
+@@ -291,8 +339,34 @@ class LIBERODataset(Dataset):
+                         )  # (episode_len, proprio_dim=9), float32
+                         self.unique_commands.add(command)
+                         num_steps = len(images)
+-                        # Add value function returns if applicable
+-                        if self.return_value_function_returns:
++                        valid_chunk_starts = None
++                        if synthetic_teacher_rollout and not value_targets_valid:
++                            # Repeated storage rows are not observations. Only complete boundary transitions are eligible.
++                            if self.chunk_size != 16 or num_steps <= 16 or (num_steps - 1) % 16:
++                                raise ValueError("Sparse Qwen replay requires 16-action chunks and 16*K+1 storage rows")
++                            group = f[f"data/{demo_key}"]
++                            boundaries = np.arange(0, num_steps, self.chunk_size)
++                            expected_observations = np.isin(np.arange(num_steps), boundaries)
++                            expected_actions = np.arange(num_steps) < num_steps - 1
++                            for name, expected in (
++                                ("valid_chunk_start_indices", boundaries[:-1]),
++                                ("observation_action_indices", boundaries),
++                                ("observation_valid_mask", expected_observations),
++                                ("action_valid_mask", expected_actions),
++                            ):
++                                if name not in group or not np.array_equal(group[name][:], expected):
++                                    raise ValueError(f"Invalid sparse replay {name} in {file}:{demo_key}")
++                            if len(actions) != num_steps or len(proprio) != num_steps or len(wrist_images) != num_steps:
++                                raise ValueError("Sparse replay arrays must use the same storage row count")
++                            valid_chunk_starts = tuple(int(index) for index in boundaries[:-1])
++                        # Opt-in synthetic values come from the teacher, never padded episode length.
++                        teacher_targets = None
++                        returns = None
++                        if synthetic_teacher_rollout and self.synthetic_replay_value_sample_prob:
++                            teacher_targets = validate_teacher_value_targets(
++                                f[f"data/{demo_key}/teacher_value_targets"][:], num_steps, self.chunk_size
++                            )
++                        elif self.return_value_function_returns and not (synthetic_teacher_rollout and not value_targets_valid):
+                             returns = compute_monte_carlo_returns(num_steps, terminal_reward=1.0, gamma=self.gamma)
+                         # Add entry to dataset dict
+                         self.data[self.num_episodes] = dict(
+@@ -305,7 +379,11 @@ class LIBERODataset(Dataset):
+                             suite=os.path.relpath(file, self.data_dir).split(os.sep)[
+                                 0
+                             ],  # Task suite folder name (e.g. libero_spatial_no_noops_rerendered)
+-                            returns=returns.copy() if self.return_value_function_returns else None,
++                            returns=returns.copy() if returns is not None else None,
++                            teacher_value_targets=teacher_targets,
++                            synthetic_teacher_rollout=synthetic_teacher_rollout,
++                            value_targets_valid=value_targets_valid,
++                            valid_chunk_start_indices=valid_chunk_starts,
+                         )
+                         # Update number of episodes
+                         self.num_episodes += 1
+@@ -484,21 +562,58 @@ class LIBERODataset(Dataset):
+         """Build a mapping from global step index to (episode index, relative index within episode)."""
+         self._step_to_episode_map = {}
+         self._total_steps = 0
++        self._current_step_indices = []
++        self._replay_step_indices_by_task = defaultdict(list)
+ 
+         # Reset suite mapping if it already exists
+         self._suite_to_step_indices = defaultdict(list)
+ 
+         for episode_idx, episode_data in self.data.items():
+             num_steps = episode_data["num_steps"]
++            command = episode_data["command"].strip().lower()
+             for i in range(num_steps):
+                 self._step_to_episode_map[self._total_steps] = (episode_idx, i)
+                 self._suite_to_step_indices[episode_data["suite"]].append(self._total_steps)
++                if self.current_tasks_ids is not None and command in {
++                    task.strip().lower() for task in self.current_tasks_ids
++                }:
++                    self._current_step_indices.append(self._total_steps)
++                elif (
++                    self.replay_tasks is not None
++                    and command in self.replay_tasks
++                    and (
++                        not episode_data.get("synthetic_teacher_rollout", False)
++                        or (
++                            i in episode_data["valid_chunk_start_indices"]
++                            if episode_data.get("valid_chunk_start_indices") is not None
++                            else i % self.chunk_size == 0 and i + self.chunk_size < num_steps
++                        )
++                    )
++                ):
++                    self._replay_step_indices_by_task[command].append(self._total_steps)
+                 self._total_steps += 1
+ 
+         # Additional bookkeeping for balanced sampling
+         self._suites = list(self._suite_to_step_indices.keys())
+         if len(self._suites) > 0:
+             self._max_suite_len = max(len(v) for v in self._suite_to_step_indices.values())
++        if self.current_task_sampling_prob is not None and self.replay_data_dir:
++            if not self._current_step_indices or set(self._replay_step_indices_by_task) != self.replay_tasks:
++                raise ValueError("balanced current/replay sampling requires data for every configured task")
++
++    def _balanced_demo_step_index(self, idx: int) -> int:
++        """Map an epoch index to a fixed current/replay ratio and task-balanced replay."""
++        probability = self.current_task_sampling_prob
++        assert probability is not None
++        current_before = int(idx * probability)
++        if int((idx + 1) * probability) > current_before:
++            return self._current_step_indices[current_before % len(self._current_step_indices)]
++        replay_draw = idx - current_before
++        tasks = sorted(self._replay_step_indices_by_task)
++        task = tasks[replay_draw % len(tasks)]
++        task_draw = replay_draw // len(tasks)
++        indices = self._replay_step_indices_by_task[task]
++        return indices[task_draw % len(indices)]
+ 
+     def _build_rollout_step_index_mapping(self):
+         """Build mapping for rollout dataset with separate tracking for successful/failure episodes."""
+@@ -598,7 +713,11 @@ class LIBERODataset(Dataset):
+ 
+         if sample_type == "demo":
+             # Get demonstration sample
+-            global_step_idx = idx % self.num_steps
++            global_step_idx = (
++                self._balanced_demo_step_index(idx)
++                if self.current_task_sampling_prob is not None and self.replay_data_dir
++                else idx % self.num_steps
++            )
+             # Using global step index, get episode index and relative step index within that episode
+             episode_idx, relative_step_idx = self._step_to_episode_map[global_step_idx]
+             episode_metadata = None
+@@ -623,11 +742,25 @@ class LIBERODataset(Dataset):
+             episode_metadata = self.rollout_episode_metadata[episode_idx]
+             episode_data = self._load_rollout_episode_data(episode_metadata)
+ 
++        synthetic_replay = bool(episode_data.get("synthetic_teacher_rollout", False))
++        real_demo = sample_type == "demo" and not synthetic_replay
++        value_targets_valid = not synthetic_replay or episode_data.get("value_targets_valid", True)
++        if episode_data.get("valid_chunk_start_indices") is not None and relative_step_idx not in episode_data["valid_chunk_start_indices"]:
++            raise ValueError("Sparse replay can only sample complete action-chunk boundary transitions")
++
+         # If returning value function samples, randomly choose whether this sample is for
+         # world model training or value function training
+         is_world_model_sample = False
+         is_value_function_sample = False
+-        if sample_type != "demo":
++        if synthetic_replay:
++            p_value = self.synthetic_replay_value_sample_prob
++            is_value_function_sample = bool(p_value and random.random() < p_value)
++            is_world_model_sample = not is_value_function_sample and random.random() < 0.5
++            rollout_data_mask = int(is_world_model_sample or is_value_function_sample)
++        elif real_demo and self.real_demo_value_sample_prob:
++            is_value_function_sample = random.random() < self.real_demo_value_sample_prob
++            rollout_data_mask = int(is_value_function_sample)
++        elif sample_type != "demo":
+             if self.return_value_function_returns:
+                 p_world_model = 0.5
+                 if random.random() < p_world_model:
+@@ -770,31 +903,25 @@ class LIBERODataset(Dataset):
+             num_steps=episode_data["num_steps"],
+         )
+ 
+-        # Get return for value function prediction
+-        if self.return_value_function_returns:
+-            return_timestep = future_frame_idx
+-            if episode_metadata is not None:
+-                value_function_return = episode_metadata["returns"][return_timestep]
+-            else:
+-                value_function_return = episode_data["returns"][return_timestep]
+-        else:
+-            value_function_return = float("-100")  # Just a placeholder
+-
+         # Calculate next future frame index if needed
+         next_future_frame_idx = next_relative_step_idx + self.chunk_size
+         max_possible_idx = episode_data["num_steps"] - 1
+         if next_future_frame_idx > max_possible_idx:
+             next_future_frame_idx = max_possible_idx
+ 
+-        # Return the next value function return as well
+-        if self.return_value_function_returns:
+-            return_timestep = next_future_frame_idx
+-            if episode_metadata is not None:
+-                next_value_function_return = episode_metadata["returns"][return_timestep]
+-            else:
+-                next_value_function_return = episode_data["returns"][return_timestep]
++        if not value_targets_valid:
++            # The checkpoint layout retains its value latent, but sparse replay never supervises it.
++            value_function_return = next_value_function_return = 0.0
++        elif synthetic_replay and self.synthetic_replay_value_sample_prob:
++            value_function_return, next_value_function_return = teacher_value_returns(
++                episode_data["teacher_value_targets"], relative_step_idx, self.chunk_size
++            )
++        elif self.return_value_function_returns:
++            returns = episode_metadata["returns"] if episode_metadata is not None else episode_data["returns"]
++            value_function_return = returns[future_frame_idx]
++            next_value_function_return = returns[next_future_frame_idx]
+         else:
+-            next_value_function_return = float("-100")  # Just a placeholder
++            value_function_return = next_value_function_return = float("-100")
+ 
+         sample_dict = {
+             "video": images,
+@@ -815,6 +942,10 @@ class LIBERODataset(Dataset):
+             ),
+             "__key__": idx,  # Unique sample identifier (required for callbacks)
+             "rollout_data_mask": rollout_data_mask,
++            "synthetic_replay_mask": int(synthetic_replay),
++            "synthetic_replay_value_sample_prob": self.synthetic_replay_value_sample_prob,
++            "real_demo_mask": int(real_demo),
++            "real_demo_value_sample_prob": self.real_demo_value_sample_prob,
+             "rollout_data_success_mask": rollout_data_success_mask,
+             "world_model_sample_mask": 1 if is_world_model_sample else 0,
+             "value_function_sample_mask": 1 if is_value_function_sample else 0,
+@@ -828,6 +959,7 @@ class LIBERODataset(Dataset):
+             "future_wrist_image_latent_idx": future_wrist_image_latent_idx if self.use_wrist_images else -1,
+             "future_image_latent_idx": future_image_latent_idx if self.use_third_person_images else -1,
+             "value_function_return": value_function_return,
++            "value_target_valid_mask": int(value_targets_valid and self.return_value_function_returns),
+             "next_action_chunk": next_action_chunk,
+             "next_value_function_return": next_value_function_return,
+         }

@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 5/9] replay-role-loss
+
+Replay role loss weights (synthetic_replay_action_loss_weight / _dynamics_loss_weight) and alternating role mask
+---
+ .../models/policy_text2world_model.py         | 146 ++++++++++++++++++
+ 1 file changed, 146 insertions(+)
+
+diff --git a/cosmos_policy/models/policy_text2world_model.py b/cosmos_policy/models/policy_text2world_model.py
+index d88c6e5..728585c 100644
+--- a/cosmos_policy/models/policy_text2world_model.py
++++ b/cosmos_policy/models/policy_text2world_model.py
+@@ -175,6 +175,95 @@ def replace_latent_with_proprio(x0: torch.Tensor, proprio: torch.Tensor, proprio
+     return new_x0
+ 
+ 
++def synthetic_replay_role_weights(synthetic_replay_mask, world_model_sample_mask, value_function_sample_mask,
++                                  action_weight, dynamics_weight, dtype):
++    """Per-sample loss multipliers: replay action rows x action_weight, replay dynamics rows x dynamics_weight."""
++    for name, weight in (("action", action_weight), ("dynamics", dynamics_weight)):
++        if not 0.0 <= weight <= 1.0:
++            raise ValueError(f"synthetic replay {name} loss weight must be in [0, 1]")
++    replay = synthetic_replay_mask.bool()
++    dynamics = replay & world_model_sample_mask.bool()
++    if value_function_sample_mask is not None and torch.any(replay & value_function_sample_mask.bool()):
++        raise ValueError("replay role weights are defined only for action and dynamics replay rows")
++    weights = torch.ones(replay.shape, dtype=dtype, device=replay.device)
++    weights[replay & ~dynamics] = action_weight
++    weights[dynamics] = dynamics_weight
++    return weights[:, None]
++
++
++def synthetic_replay_alternating_loss_mask(
++    synthetic_replay_mask: torch.Tensor,
++    world_model_sample_mask: torch.Tensor,
++    action_indices: torch.Tensor,
++    future_image_indices: torch.Tensor,
++    num_frames: int,
++    dtype: torch.dtype,
++    value_function_sample_mask: Optional[torch.Tensor] = None,
++    value_indices: Optional[torch.Tensor] = None,
++    synthetic_replay_value_sample_prob: float = 0.0,
++    real_demo_mask: Optional[torch.Tensor] = None,
++    real_demo_value_sample_prob: float = 0.0,
++    future_wrist_image_indices: Optional[torch.Tensor] = None,
++    future_proprio_indices: Optional[torch.Tensor] = None,
++) -> torch.Tensor:
++    """Train policy, complete future state, or value while preserving role loss mass."""
++    for name, probability in (("synthetic_replay_value_sample_prob", synthetic_replay_value_sample_prob),
++                              ("real_demo_value_sample_prob", real_demo_value_sample_prob)):
++        if not 0.0 <= probability < 1.0:
++            raise ValueError(f"{name} must be in [0, 1)")
++    mask = torch.ones((len(synthetic_replay_mask), num_frames), dtype=dtype, device=synthetic_replay_mask.device)
++    replay_indices = torch.nonzero(synthetic_replay_mask, as_tuple=False).squeeze(-1)
++    if len(replay_indices):
++        mask[replay_indices] = 0
++        target_indices = torch.where(
++            world_model_sample_mask[replay_indices].bool(),
++            future_image_indices[replay_indices],
++            action_indices[replay_indices],
++        )
++        value_samples = torch.zeros_like(replay_indices, dtype=torch.bool)
++        if value_function_sample_mask is not None:
++            value_samples = value_function_sample_mask[replay_indices].bool()
++        if torch.any(value_samples):
++            if not synthetic_replay_value_sample_prob or value_indices is None:
++                raise ValueError("synthetic value samples require a positive probability and value indices")
++            if torch.any(value_indices[replay_indices[value_samples]] < 0):
++                raise ValueError("synthetic value samples require an available value latent")
++            target_indices = torch.where(value_samples, value_indices[replay_indices], target_indices)
++        # Preserve the expected policy/dynamics coefficients when value replay takes sampling slots.
++        weights = torch.where(value_samples, float(num_frames), num_frames / (1 - synthetic_replay_value_sample_prob))
++        mask[replay_indices, target_indices] = weights.to(dtype)
++        dynamics_indices = replay_indices[world_model_sample_mask[replay_indices].bool() & ~value_samples]
++        if len(dynamics_indices):
++            if future_wrist_image_indices is None or future_proprio_indices is None:
++                raise ValueError("synthetic dynamics samples require future agentview, wrist, and proprio targets")
++            future_indices = torch.stack((future_image_indices[dynamics_indices],
++                                          future_wrist_image_indices[dynamics_indices],
++                                          future_proprio_indices[dynamics_indices]), dim=1)
++            if torch.any((future_indices < 0) | (future_indices >= num_frames)):
++                raise ValueError("synthetic dynamics samples require available future-state latents")
++            if torch.any((future_indices[:, 0] == future_indices[:, 1])
++                         | (future_indices[:, 0] == future_indices[:, 2])
++                         | (future_indices[:, 1] == future_indices[:, 2])):
++                raise ValueError("future agentview, wrist, and proprio targets must occupy distinct latent slots")
++            # Share the existing dynamics coefficient equally across the three future-state targets.
++            mask[dynamics_indices[:, None], future_indices] = num_frames / (3 * (1 - synthetic_replay_value_sample_prob))
++    if real_demo_mask is not None:
++        if torch.any(real_demo_mask.bool() & synthetic_replay_mask.bool()):
++            raise ValueError("real_demo_mask and synthetic_replay_mask must be disjoint")
++        real_indices = torch.nonzero(real_demo_mask, as_tuple=False).squeeze(-1)
++        mask[real_indices] = 1 / (1 - real_demo_value_sample_prob)
++        if value_function_sample_mask is not None:
++            real_value_indices = real_indices[value_function_sample_mask[real_indices].bool()]
++            if len(real_value_indices):
++                if not real_demo_value_sample_prob or value_indices is None:
++                    raise ValueError("real demo value samples require a positive probability and value indices")
++                if torch.any(value_indices[real_value_indices] < 0):
++                    raise ValueError("real demo value samples require an available value latent")
++                mask[real_value_indices] = 0
++                mask[real_value_indices, value_indices[real_value_indices]] = num_frames
++    return mask
++
++
+ @attrs.define(slots=False)
+ class CosmosPolicyModelConfig(BaseText2WorldModelConfig):
+     """
+@@ -201,6 +290,14 @@ class CosmosPolicyModelConfig(BaseText2WorldModelConfig):
+     mask_loss_for_action_future_state_prediction: bool = False
+     # Whether to use loss masking on value prediction during policy predictions (so we only take loss on action + future state predictions)
+     mask_value_prediction_loss_for_policy_prediction: bool = False
++    alternate_synthetic_replay_policy_dynamics: bool = False
++    synthetic_replay_value_sample_prob: float = 0.0
++    real_demo_value_sample_prob: float = 0.0
++    # Phase A arm switches (2026-09-28): scale the loss of synthetic replay rows by sampled role. The sampling is
++    # unchanged, so every arm sees the same current-task exposure. A0 (matched no replay): both 0. A4 (actions only):
++    # dynamics 0. A5 / A6: both 1.
++    synthetic_replay_action_loss_weight: float = 1.0
++    synthetic_replay_dynamics_loss_weight: float = 1.0
+     # Whether to mask out some inputs (current state and action) during future state value prediction
+     mask_current_state_action_for_value_prediction: bool = False
+     # Whether to mask out some inputs (future state) during Q(s,a) prediction
+@@ -411,6 +508,14 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+                 - Tensor: The computed loss for the training step as a PyTorch Tensor.
+         """
+         self._update_train_stats(data_batch)
++        for name in ("synthetic_replay_value_sample_prob", "real_demo_value_sample_prob"):
++            probability = getattr(self.config, name)
++            if name in data_batch or probability:
++                probabilities = data_batch[name]
++                if not torch.allclose(probabilities, torch.full_like(probabilities, probability)):
++                    raise ValueError(f"model and dataset {name} must match")
++                if probability and not self.config.alternate_synthetic_replay_policy_dynamics:
++                    raise ValueError("dedicated value replay requires the alternating loss mask")
+ 
+         if self.packnet is not None:
+             self.packnet.set_norm_layers_eval(self.net)
+@@ -455,6 +560,10 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+             value_function_sample_mask=data_batch["value_function_sample_mask"],
+             value_function_return=data_batch["value_function_return"],
+             value_indices=data_batch["value_latent_idx"],
++            synthetic_replay_mask=data_batch.get(
++                "synthetic_replay_mask", torch.zeros_like(data_batch["rollout_data_mask"])
++            ),
++            real_demo_mask=data_batch.get("real_demo_mask", torch.zeros_like(data_batch["rollout_data_mask"])),
+         )
+ 
+         if self.loss_reduce == "mean":
+@@ -507,6 +616,8 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+         value_function_sample_mask: torch.Tensor,
+         value_function_return: torch.Tensor,
+         value_indices: torch.Tensor,
++        synthetic_replay_mask: torch.Tensor,
++        real_demo_mask: Optional[torch.Tensor] = None,
+     ):
+         """
+         NOTE (user): Modified to add action chunk prediction and future image prediction + action chunk loss logging.
+@@ -717,6 +828,30 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+                     mask_B_T[world_batch_indices, future_proprio_indices[world_batch_indices]] = 1
+             final_mask_B_T = final_mask_B_T * mask_B_T
+ 
++        if self.config.alternate_synthetic_replay_policy_dynamics:
++            assert torch.all(future_image_indices[synthetic_replay_mask.bool()] != -1)
++            final_mask_B_T = final_mask_B_T * synthetic_replay_alternating_loss_mask(
++                synthetic_replay_mask.bool(),
++                world_model_sample_mask,
++                action_indices,
++                future_image_indices,
++                T,
++                x0_B_C_T_H_W.dtype,
++                value_function_sample_mask=value_function_sample_mask,
++                value_indices=value_indices,
++                synthetic_replay_value_sample_prob=self.config.synthetic_replay_value_sample_prob,
++                real_demo_mask=real_demo_mask,
++                real_demo_value_sample_prob=self.config.real_demo_value_sample_prob,
++                future_wrist_image_indices=future_wrist_image_indices,
++                future_proprio_indices=future_proprio_indices,
++            )
++            action_weight = self.config.synthetic_replay_action_loss_weight
++            dynamics_weight = self.config.synthetic_replay_dynamics_loss_weight
++            if action_weight != 1.0 or dynamics_weight != 1.0:
++                final_mask_B_T = final_mask_B_T * synthetic_replay_role_weights(
++                    synthetic_replay_mask.bool(), world_model_sample_mask, value_function_sample_mask,
++                    action_weight, dynamics_weight, x0_B_C_T_H_W.dtype)
++
+         # If applicable, upweight the loss on the action predictions by a factor of `action_loss_multiplier`
+         if self.config.action_loss_multiplier != 1:
+             # Only upweight the loss on the action indices
+@@ -735,6 +870,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+             self.config.mask_loss_for_action_future_state_prediction
+             or self.config.mask_current_state_action_for_value_prediction
+             or self.config.mask_future_state_for_qvalue_prediction
++            or self.config.alternate_synthetic_replay_policy_dynamics
+             or self.config.action_loss_multiplier != 1
+         ):
+             kendall_loss = kendall_loss * rearrange(final_mask_B_T, "b t -> b 1 t 1 1")
+@@ -895,6 +1031,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+         skip_vae_encoding: bool = False,
+         previous_generated_latent: torch.Tensor = None,
+         return_orig_clean_latent_frames: bool = False,
++        denoiser_observer=None,
+         **kwargs,
+     ) -> torch.Tensor:
+         """
+@@ -952,6 +1089,14 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+                 skip_vae_encoding=skip_vae_encoding,
+                 previous_generated_latent=previous_generated_latent,
+             )
++        if denoiser_observer is not None and hasattr(denoiser_observer, "prepare"):
++            denoiser_observer.prepare(
++                data_batch,
++                guidance,
++                is_negative_prompt=is_negative_prompt,
++                skip_vae_encoding=skip_vae_encoding,
++                previous_generated_latent=previous_generated_latent,
++            )
+ 
+         # NOTE (user): Add random variance scaling to increase diversity in outputs
+         if use_variance_scale:
+@@ -1005,6 +1150,7 @@ class CosmosPolicyDiffusionModel(BaseDiffusionModel):
+             sigma_max=sigma_max * sigma_max_variance_scale,
+             sigma_min=self.sde.sigma_min * sigma_min_variance_scale,
+             solver_option=solver_option,
++            denoiser_observer=denoiser_observer,
+         )
+         if self.net.is_context_parallel_enabled:
+             samples = cat_outputs_cp(samples, seq_dim=2, cp_group=self.get_context_parallel_group())

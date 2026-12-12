@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 7/9] sampler-denoiser-observer
+
+Denoiser observer hook in the EDM sampler (used by the uncertainty gate)
+---
+ cosmos_policy/modules/cosmos_sampler.py | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/cosmos_policy/modules/cosmos_sampler.py b/cosmos_policy/modules/cosmos_sampler.py
+index ef9e42c..3292d2f 100644
+--- a/cosmos_policy/modules/cosmos_sampler.py
++++ b/cosmos_policy/modules/cosmos_sampler.py
+@@ -63,11 +63,17 @@ class CosmosPolicySampler(Sampler):
+         S_max: float = float("inf"),
+         S_noise: float = 1,
+         solver_option: str = "2ab",
++        denoiser_observer: Optional[Callable] = None,
+     ) -> torch.Tensor:
+         in_dtype = x_sigma_max.dtype
+ 
+         def float64_x0_fn(x_B_StateShape: torch.Tensor, t_B: torch.Tensor) -> torch.Tensor:
+-            return x0_fn(x_B_StateShape.to(in_dtype), t_B.to(in_dtype)).to(torch.float64)
++            x = x_B_StateShape.to(in_dtype)
++            sigma = t_B.to(in_dtype)
++            prediction = x0_fn(x, sigma)
++            if denoiser_observer is not None:
++                denoiser_observer(x, sigma, x0_fn)
++            return prediction.to(torch.float64)
+ 
+         is_multistep = is_multi_step_fn_supported(solver_option)
+         is_rk = is_runge_kutta_fn_supported(solver_option)

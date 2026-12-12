@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 8/9] uncertainty-dropout-vfd
+
+MC-dropout VFD uncertainty module (new package cosmos_policy.uncertainty)
+---
+ cosmos_policy/uncertainty/__init__.py    |   1 +
+ cosmos_policy/uncertainty/dropout_vfd.py | 355 +++++++++++++++++++++++
+ 2 files changed, 356 insertions(+)
+ create mode 100644 cosmos_policy/uncertainty/__init__.py
+ create mode 100644 cosmos_policy/uncertainty/dropout_vfd.py
+
+diff --git a/cosmos_policy/uncertainty/__init__.py b/cosmos_policy/uncertainty/__init__.py
+new file mode 100644
+index 0000000..6cb38db
+--- /dev/null
++++ b/cosmos_policy/uncertainty/__init__.py
+@@ -0,0 +1 @@
++"""Uncertainty measurements for policy evaluation."""
+diff --git a/cosmos_policy/uncertainty/dropout_vfd.py b/cosmos_policy/uncertainty/dropout_vfd.py
+new file mode 100644
+index 0000000..8e1fcbd
+--- /dev/null
++++ b/cosmos_policy/uncertainty/dropout_vfd.py
+@@ -0,0 +1,355 @@
++"""Two-expert MC-dropout vector-field disagreement."""
++
++from __future__ import annotations
++
++import math
++from contextlib import contextmanager
++from typing import Callable, Sequence
++
++import torch
++import torch.nn.functional as F
++from torch import nn
++
++from cosmos_policy._src.imaginaire.modules.res_sampler import get_rev_ts
++
++
++def extract_action_chunk(
++    first: torch.Tensor,
++    action_latent_idx: int,
++    action_shape: tuple[int, int],
++) -> torch.Tensor:
++    """Extract and average duplicated action chunks from a policy latent."""
++    flat_action = first[:, :, action_latent_idx].float().flatten(1)
++    num_action_elements = math.prod(action_shape)
++    num_action_chunks = flat_action.shape[1] // num_action_elements
++    if num_action_chunks < 1:
++        raise ValueError(f"Action shape {action_shape} exceeds the action latent size")
++    return flat_action[:, : num_action_chunks * num_action_elements].reshape(
++        flat_action.shape[0], num_action_chunks, *action_shape
++    ).mean(dim=1)
++
++
++def action_pairwise_squared_vfd(
++    first: torch.Tensor,
++    second: torch.Tensor,
++    action_latent_idx: int,
++    action_shape: tuple[int, int],
++) -> torch.Tensor:
++    """Return squared L2 disagreement after extracting the represented action chunk."""
++    difference = extract_action_chunk(first - second, action_latent_idx, action_shape)
++    return difference.flatten(1).square().sum(dim=1).mean()
++
++
++def final_action_disagreement_metrics(first: torch.Tensor, second: torch.Tensor) -> dict:
++    """Score two terminal action chunks in their shared normalized action space."""
++    first = first.float()
++    second = second.float()
++    difference = first - second
++    flat_first = first.flatten(1)
++    flat_second = second.flatten(1)
++    flat_difference = difference.flatten(1)
++    absolute = flat_difference.abs()
++
++    first_norm = flat_first.norm(dim=1)
++    second_norm = flat_second.norm(dim=1)
++    cosine = F.cosine_similarity(flat_first, flat_second, dim=1)
++    cosine = torch.where((first_norm == 0) & (second_norm == 0), torch.ones_like(cosine), cosine)
++
++    continuous = difference[..., :-1].flatten(1)
++    continuous_l2 = continuous.norm(dim=1).mean() if continuous.shape[1] else difference.new_zeros(())
++    ensemble_variance = torch.stack([first, second]).var(dim=0, unbiased=True)
++
++    return {
++        "action_l1": float(absolute.sum(dim=1).mean().item()),
++        "action_l2": float(flat_difference.norm(dim=1).mean().item()),
++        "action_mae": float(absolute.mean().item()),
++        "action_rmse": float(flat_difference.square().mean(dim=1).sqrt().mean().item()),
++        "action_cosine_distance": float((1 - cosine).mean().item()),
++        "action_linf": float(absolute.max(dim=1).values.mean().item()),
++        "ensemble_terminal_variance": float(
++            torch.log(ensemble_variance + 1e-8).sum(dim=(1, 2)).mean().item()
++        ),
++        "continuous_l2": float(continuous_l2.item()),
++        "gripper_mae": float(difference[..., -1].abs().mean().item()),
++        "per_action_dimension_mae": difference.abs().mean(dim=(0, 1)).tolist(),
++    }
++
++
++def paper_vfd_score(
++    pairwise_squared: torch.Tensor,
++    times: torch.Tensor,
++    final_steps: int,
++) -> torch.Tensor:
++    """Average equation (7) over the final steps and expert-owned paths."""
++    pairwise_squared = pairwise_squared[-final_steps:]
++    times = times[-final_steps:]
++    num_owners = pairwise_squared.shape[1]
++    weights = times / (1 - times)
++    return (weights[:, None] * pairwise_squared).sum() / (final_steps * num_owners)
++
++
++def decu_score(pairwise_squared: torch.Tensor, final_steps: int) -> torch.Tensor:
++    """Two-member PaiDE score, averaged over selected steps and owner states."""
++    distances = pairwise_squared[-final_steps:]
++    return (math.log(2) - torch.logaddexp(torch.zeros_like(distances), -distances)).mean()
++
++
++def edm_sigma_to_clean_time(sigma: torch.Tensor) -> torch.Tensor:
++    """Map the EDM noise level to the clean-directed OT flow time."""
++    return 1 / (1 + sigma)
++
++
++def edm_x0_to_clean_velocity(
++    x_sigma: torch.Tensor,
++    x0_prediction: torch.Tensor,
++    sigma: torch.Tensor,
++) -> torch.Tensor:
++    """Convert an EDM clean prediction into the noise-to-data OT velocity."""
++    scale = sigma.reshape((-1,) + (1,) * (x_sigma.ndim - 1)).to(dtype=x_sigma.dtype)
++    epsilon_prediction = (x_sigma - x0_prediction) / scale
++    return x0_prediction - epsilon_prediction
++
++
++def _two_expert_vfd_summary(
++    x: torch.Tensor,
++    sigma: torch.Tensor,
++    denoisers: Sequence[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]],
++    action_latent_idx: int,
++    action_shape: tuple[int, int],
++    num_steps: int,
++    final_steps: int,
++    sigma_min: float,
++    metadata: dict,
++) -> dict:
++    sigma_max = float(sigma.float().mean().item())
++    if sigma_max <= sigma_min:
++        raise ValueError("VFD requires sigma_max greater than sigma_min")
++    sigmas = get_rev_ts(sigma_min, sigma_max, num_steps - 1, ts_order=7).to(x.device)
++    times = edm_sigma_to_clean_time(sigmas).float()
++    distances = torch.zeros(num_steps, 2, device=x.device, dtype=torch.float32)
++    initial_clean_state = x.detach().clone() / (1 + sigmas[0].to(x.dtype))
++    trajectories = [initial_clean_state.clone(), initial_clean_state.clone()]
++    final_actions = [None, None]
++
++    for step in range(num_steps):
++        sigma_value = sigmas[step].to(x.dtype)
++        sigma_batch = sigma_value.expand(x.shape[0])
++        owner_velocities = []
++        for owner in range(2):
++            x_sigma = x if step == 0 else trajectories[owner] * (1 + sigma_value)
++            predictions = [denoiser(x_sigma, sigma_batch) for denoiser in denoisers]
++            velocities = [
++                edm_x0_to_clean_velocity(x_sigma, prediction, sigma_batch)
++                for prediction in predictions
++            ]
++            distances[step, owner] = action_pairwise_squared_vfd(
++                velocities[0], velocities[1], action_latent_idx, action_shape
++            )
++            owner_velocities.append(velocities[owner])
++            if step == num_steps - 1:
++                final_actions[owner] = extract_action_chunk(
++                    predictions[owner], action_latent_idx, action_shape
++                )
++        if step < num_steps - 1:
++            delta_time = (times[step + 1] - times[step]).to(x.dtype)
++            trajectories = [
++                trajectory + delta_time * owner_velocity
++                for trajectory, owner_velocity in zip(trajectories, owner_velocities)
++            ]
++
++    if any(action is None for action in final_actions):
++        raise RuntimeError("VFD did not produce terminal action chunks")
++    terminal_actions = [action for action in final_actions if action is not None]
++    aggregation_steps = list(range(num_steps - final_steps, num_steps))
++    return {
++        "query_vfd": float(paper_vfd_score(distances, times, final_steps).item()),
++        "query_decu": float(decu_score(distances, final_steps).item()),
++        "final_action_metrics": final_action_disagreement_metrics(*terminal_actions),
++        "final_action_vectors": [action[0].detach().cpu().tolist() for action in terminal_actions],
++        "per_step": [
++            {
++                "sigma": float(sigmas[step].item()),
++                "t": float(times[step].item()),
++                "weight": float((times[step] / (1 - times[step])).item()),
++                "owner_distances": distances[step].tolist(),
++                "selected": step in aggregation_steps,
++            }
++            for step in range(num_steps)
++        ],
++        "aggregation_steps": aggregation_steps,
++        "noise_samples": 1,
++        "terminal_action_noise_coupling": "shared",
++        "terminal_action_space": "normalized",
++        "num_models": 2,
++        "action_shape": list(action_shape),
++        **metadata,
++    }
++
++
++@contextmanager
++def _enable_dropout(modules: Sequence[nn.Dropout]):
++    states = [(module.training, module.p) for module in modules]
++    try:
++        for module in modules:
++            module.p = 0.1
++            module.train(True)
++        yield
++    finally:
++        for module, (training, probability) in zip(modules, states):
++            module.p = probability
++            module.train(training)
++
++
++class DropoutVFDProbe:
++    """Two-expert MC-dropout VFD estimator following both expert-owned paths."""
++
++    def __init__(
++        self,
++        network: nn.Module,
++        action_latent_idx: int,
++        action_shape: tuple[int, int],
++        dropout_p: float = 0.1,
++        expert_seeds: Sequence[int] = (195, 196),
++        num_steps: int = 5,
++        final_steps: int = 3,
++        sigma_min: float = 0.01,
++        dropout_module_names: Sequence[str] | None = None,
++    ) -> None:
++        if len(expert_seeds) != 2 or expert_seeds[0] == expert_seeds[1]:
++            raise ValueError("VFD requires exactly two distinct expert seeds")
++        if not math.isclose(dropout_p, 0.1):
++            raise ValueError("VFD currently supports dropout probability 0.1")
++        self.network = network
++        self.action_latent_idx = int(action_latent_idx)
++        self.action_shape = tuple(int(size) for size in action_shape)
++        self.dropout_p = float(dropout_p)
++        self.expert_seeds = tuple(int(seed) for seed in expert_seeds)
++        self.num_steps = int(num_steps)
++        self.final_steps = int(final_steps)
++        self.sigma_min = float(sigma_min)
++        if self.num_steps < 2:
++            raise ValueError("VFD num_steps must be at least 2")
++        if not 1 <= self.final_steps <= self.num_steps:
++            raise ValueError("VFD final_steps must be between 1 and num_steps")
++        if dropout_module_names is None:
++            selected = [
++                (name, module)
++                for name, module in network.named_modules()
++                if isinstance(module, nn.Dropout) and math.isclose(float(module.p), self.dropout_p)
++            ]
++        else:
++            modules = dict(network.named_modules())
++            missing = [name for name in dropout_module_names if name not in modules]
++            if missing:
++                raise ValueError(f"Dropout modules not found: {missing}")
++            selected = [(name, modules[name]) for name in dropout_module_names]
++            invalid = [
++                name
++                for name, module in selected
++                if not isinstance(module, nn.Dropout) or not math.isclose(float(module.p), self.dropout_p)
++            ]
++            if invalid:
++                raise ValueError(f"Expected nn.Dropout(p={self.dropout_p}) modules: {invalid}")
++        self.dropout_module_names = [name for name, _ in selected]
++        self.dropouts = [module for _, module in selected]
++        if not self.dropouts:
++            raise ValueError("No nn.Dropout(p=0.1) modules found in the policy network")
++        self._summary = None
++
++    def _expert_prediction(self, seed, x, sigma, denoiser):
++        device_ids = [x.device.index] if x.is_cuda and x.device.index is not None else []
++        with torch.random.fork_rng(devices=device_ids):
++            torch.manual_seed(seed)
++            with _enable_dropout(self.dropouts):
++                return denoiser(x, sigma)
++
++    def __call__(
++        self,
++        x: torch.Tensor,
++        sigma: torch.Tensor,
++        denoiser: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
++    ) -> None:
++        if self._summary is not None:
++            return
++        experts = [
++            lambda state, level, seed=seed: self._expert_prediction(seed, state, level, denoiser)
++            for seed in self.expert_seeds
++        ]
++        self._summary = _two_expert_vfd_summary(
++            x,
++            sigma,
++            experts,
++            self.action_latent_idx,
++            self.action_shape,
++            self.num_steps,
++            self.final_steps,
++            self.sigma_min,
++            {
++                "expert_seeds": list(self.expert_seeds),
++                "dropout_probability": self.dropout_p,
++                "dropout_module_names": self.dropout_module_names,
++                "method": "two_path_mcdropout_vfd_ot",
++            },
++        )
++
++    def summary(self) -> dict:
++        if self._summary is None:
++            raise RuntimeError("No denoiser evaluations were observed")
++        return self._summary
++
++
++class DeepEnsembleVFDProbe:
++    """Two-model VFD estimator following both models' owned paths."""
++
++    def __init__(
++        self,
++        secondary_model,
++        action_latent_idx: int,
++        action_shape: tuple[int, int],
++        expert_checkpoints: Sequence[str],
++        num_steps: int = 5,
++        final_steps: int = 3,
++        sigma_min: float = 0.01,
++    ) -> None:
++        if len(expert_checkpoints) != 2:
++            raise ValueError("Deep-ensemble VFD requires exactly two checkpoints")
++        self.secondary_model = secondary_model
++        self.action_latent_idx = int(action_latent_idx)
++        self.action_shape = tuple(int(size) for size in action_shape)
++        self.expert_checkpoints = tuple(str(path) for path in expert_checkpoints)
++        self.num_steps = int(num_steps)
++        self.final_steps = int(final_steps)
++        self.sigma_min = float(sigma_min)
++        if self.num_steps < 2:
++            raise ValueError("VFD num_steps must be at least 2")
++        if not 1 <= self.final_steps <= self.num_steps:
++            raise ValueError("VFD final_steps must be between 1 and num_steps")
++        self._secondary_denoiser = None
++        self._summary = None
++
++    def prepare(self, data_batch: dict, guidance: float, **kwargs) -> None:
++        self._secondary_denoiser = self.secondary_model.get_x0_fn_from_batch(
++            data_batch, guidance, **kwargs
++        )
++
++    def __call__(self, x: torch.Tensor, sigma: torch.Tensor, primary_denoiser: Callable) -> None:
++        if self._summary is not None:
++            return
++        if self._secondary_denoiser is None:
++            raise RuntimeError("Deep-ensemble VFD probe was not prepared")
++        self._summary = _two_expert_vfd_summary(
++            x, sigma, [primary_denoiser, self._secondary_denoiser],
++            self.action_latent_idx, self.action_shape, self.num_steps,
++            self.final_steps, self.sigma_min,
++            {
++                "expert_checkpoints": list(self.expert_checkpoints),
++                "expert_seeds": [],
++                "dropout_probability": None,
++                "method": "two_path_deep_ensemble_vfd_ot",
++            },
++        )
++
++    def summary(self) -> dict:
++        if self._summary is None:
++            raise RuntimeError("No denoiser evaluations were observed")
++        return self._summary

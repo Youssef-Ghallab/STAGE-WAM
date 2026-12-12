@@ -1,0 +1,2152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: repo-cleanup <noreply@example.invalid>
+Date: Wed, 7 Oct 2026 00:00:00 +0000
+Subject: [PATCH 9/9] rollout-and-render-scripts
+
+Teacher rollout generation, frame sampling and rendering scripts (new files under cosmos_policy/scripts)
+---
+ .../scripts/analyze_wam_feedback_rollouts.py  | 406 ++++++++++
+ .../scripts/cosmos3_edge_text2frame.py        | 179 +++++
+ .../scripts/generate_qwen_wam_rollouts.py     | 717 ++++++++++++++++++
+ .../render_uncertainty_dashboard_videos.py    | 278 +++++++
+ .../scripts/render_world_model_agentview.py   | 177 +++++
+ .../scripts/sample_libero_teacher_frames.py   | 116 +++
+ .../scripts/score_wam_observation_dino.py     | 214 ++++++
+ 7 files changed, 2087 insertions(+)
+ create mode 100644 cosmos_policy/scripts/analyze_wam_feedback_rollouts.py
+ create mode 100644 cosmos_policy/scripts/cosmos3_edge_text2frame.py
+ create mode 100644 cosmos_policy/scripts/generate_qwen_wam_rollouts.py
+ create mode 100644 cosmos_policy/scripts/render_uncertainty_dashboard_videos.py
+ create mode 100644 cosmos_policy/scripts/render_world_model_agentview.py
+ create mode 100644 cosmos_policy/scripts/sample_libero_teacher_frames.py
+ create mode 100644 cosmos_policy/scripts/score_wam_observation_dino.py
+
+diff --git a/cosmos_policy/scripts/analyze_wam_feedback_rollouts.py b/cosmos_policy/scripts/analyze_wam_feedback_rollouts.py
+new file mode 100644
+index 0000000..18ead9c
+--- /dev/null
++++ b/cosmos_policy/scripts/analyze_wam_feedback_rollouts.py
+@@ -0,0 +1,406 @@
++#!/usr/bin/env python3
++"""Compare autoregressive WAM feedback rollouts with source demonstrations."""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import io
++import json
++from collections import defaultdict
++from pathlib import Path
++
++import h5py
++import matplotlib
++import numpy as np
++from PIL import Image, ImageDraw, ImageFont
++
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt  # noqa: E402
++
++CHECKPOINTS = (1, 2, 3, 4, 14)
++COLORS = ("#1479d1", "#d45b28", "#26966f", "#9a5ab5", "#bf9326", "#526272")
++
++
++def cosine_similarity(predicted: np.ndarray, ground_truth: np.ndarray) -> float:
++    predicted = np.asarray(predicted, dtype=np.float64).reshape(-1)
++    ground_truth = np.asarray(ground_truth, dtype=np.float64).reshape(-1)
++    if predicted.shape != ground_truth.shape:
++        raise ValueError(f"action shape mismatch: {predicted.shape} vs {ground_truth.shape}")
++    denominator = np.linalg.norm(predicted) * np.linalg.norm(ground_truth)
++    return float(np.dot(predicted, ground_truth) / denominator) if denominator else float("nan")
++
++
++def aligned_action_cosines(predicted: np.ndarray, ground_truth: np.ndarray, actions_per_query: int) -> list[float]:
++    """Return one cosine per WAM update against the same GT action interval."""
++    predicted = np.asarray(predicted)
++    ground_truth = np.asarray(ground_truth)
++    if predicted.ndim == 2:
++        if actions_per_query != 1:
++            raise ValueError("2-D predicted actions require actions_per_query=1")
++        count = min(len(predicted), len(ground_truth))
++        return [cosine_similarity(predicted[i], ground_truth[i]) for i in range(count)]
++    if predicted.ndim != 3 or predicted.shape[1] != actions_per_query:
++        raise ValueError("predicted actions must be (queries, action_dim) or (queries, chunk, action_dim)")
++    count = min(len(predicted), len(ground_truth) // actions_per_query)
++    return [
++        cosine_similarity(
++            predicted[i],
++            ground_truth[i * actions_per_query : (i + 1) * actions_per_query],
++        )
++        for i in range(count)
++    ]
++
++
++def load_records(rollout_root: Path) -> list[dict]:
++    manifest = rollout_root / "manifest.jsonl"
++    records = [json.loads(line) for line in manifest.read_text(encoding="utf-8").splitlines() if line]
++    if not records:
++        raise ValueError(f"empty rollout manifest: {manifest}")
++    required = {
++        "rollout_id",
++        "task_id",
++        "task_description",
++        "actions",
++        "actions_per_chunk",
++        "frames",
++        "source_hdf5",
++        "source_demo",
++        "source_timestep",
++    }
++    for record in records:
++        missing = required - record.keys()
++        if missing:
++            raise ValueError(f"{record.get('rollout_id', 'rollout')}: missing {sorted(missing)}")
++        if record.get("autoregressive_feedback") != "images_and_predicted_proprio":
++            raise ValueError(f"{record['rollout_id']}: not an image-and-proprio feedback rollout")
++    return records
++
++
++def action_rows(rollout_root: Path, record: dict, max_step: int) -> list[dict]:
++    predicted = np.load(rollout_root / record["actions"])
++    actions_per_chunk = int(record["actions_per_chunk"])
++    source_timestep = int(record["source_timestep"])
++    with h5py.File(record["source_hdf5"], "r") as source:
++        ground_truth = source[f"data/{record['source_demo']}/actions"][source_timestep:]
++    cosines = aligned_action_cosines(predicted, ground_truth, actions_per_chunk)
++    return [
++        {
++            "rollout_id": record["rollout_id"],
++            "task_id": int(record["task_id"]),
++            "feedback_step": step,
++            "ground_truth_action_start": source_timestep + (step - 1) * actions_per_chunk,
++            "ground_truth_action_end": source_timestep + step * actions_per_chunk - 1,
++            "cosine_similarity": cosine,
++        }
++        for step, cosine in enumerate(cosines[:max_step], start=1)
++    ]
++
++
++def image_stream(obs: h5py.Group, *names: str) -> h5py.Dataset:
++    for name in names:
++        if name in obs:
++            return obs[name]
++    raise KeyError(f"none of these image streams exist: {names}")
++
++
++def decode_image(dataset: h5py.Dataset, index: int) -> Image.Image:
++    value = dataset[index]
++    if dataset.dtype.kind == "O":
++        return Image.open(io.BytesIO(np.asarray(value, dtype=np.uint8).tobytes())).convert("RGB")
++    return Image.fromarray(np.asarray(value, dtype=np.uint8), "RGB")
++
++
++def font(size: int, bold: bool = False) -> ImageFont.ImageFont:
++    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
++    try:
++        return ImageFont.truetype(name, size)
++    except OSError:
++        return ImageFont.load_default()
++
++
++def has_visual_checkpoints(record: dict, steps: tuple[int, ...]) -> bool:
++    if len(record["frames"]) <= max(steps):
++        return False
++    endpoint = int(record["source_timestep"]) + max(steps) * int(record["actions_per_chunk"])
++    with h5py.File(record["source_hdf5"], "r") as source:
++        obs = source[f"data/{record['source_demo']}/obs"]
++        primary = image_stream(obs, "agentview_rgb_jpeg", "agentview_rgb")
++        wrist = image_stream(obs, "eye_in_hand_rgb_jpeg", "eye_in_hand_rgb")
++        return endpoint < len(primary) and endpoint < len(wrist)
++
++
++def render_example(
++    rollout_root: Path,
++    record: dict,
++    output: Path,
++    steps: tuple[int, ...],
++    cosines: dict[int, float],
++) -> None:
++    actions_per_chunk = int(record["actions_per_chunk"])
++    source_timestep = int(record["source_timestep"])
++    with h5py.File(record["source_hdf5"], "r") as source:
++        source_obs = source[f"data/{record['source_demo']}/obs"]
++        ground_truth_streams = (
++            image_stream(source_obs, "agentview_rgb_jpeg", "agentview_rgb"),
++            image_stream(source_obs, "eye_in_hand_rgb_jpeg", "eye_in_hand_rgb"),
++        )
++        cell = 224
++        label_width, top, gap, footer = 210, 126, 10, 52
++        width = label_width + len(steps) * (cell + gap) - gap + 24
++        height = top + 4 * (cell + gap) - gap + footer
++        canvas = Image.new("RGB", (width, height), "#10151d")
++        draw = ImageDraw.Draw(canvas)
++        draw.text(
++            (24, 16),
++            f"TASK {record['task_id']}  |  {record['rollout_id']}",
++            fill="#55a7ff",
++            font=font(19, True),
++        )
++        draw.text((24, 48), record["task_description"], fill="#f4f7fb", font=font(25, True))
++        draw.text(
++            (24, 84),
++            f"Closed-loop WAM output vs demonstration endpoint ({actions_per_chunk} actions/update)",
++            fill="#aeb9c8",
++            font=font(15),
++        )
++        row_specs = (
++            ("Agent view", "WAM output", "primary_image", None, True),
++            ("Agent view", "Ground truth", None, ground_truth_streams[0], False),
++            ("Wrist view", "WAM output", "wrist_image", None, True),
++            ("Wrist view", "Ground truth", None, ground_truth_streams[1], False),
++        )
++        for column, step in enumerate(steps):
++            x = label_width + column * (cell + gap)
++            color = "#ff8a65" if step == steps[-1] else "#f4f7fb"
++            draw.text(
++                (x + cell // 2, 107),
++                f"update {step}  cos={cosines[step]:.3f}",
++                fill=color,
++                font=font(15, True),
++                anchor="mm",
++            )
++        for row, (view, label, frame_key, stream, generated) in enumerate(row_specs):
++            y = top + row * (cell + gap)
++            draw.rounded_rectangle((16, y, label_width - 14, y + cell), radius=10, fill="#18202b")
++            draw.text((32, y + 82), view, fill="#f4f7fb", font=font(19, True))
++            draw.text(
++                (32, y + 114),
++                label,
++                fill="#55a7ff" if generated else "#54d49b",
++                font=font(17, True),
++            )
++            for column, step in enumerate(steps):
++                if generated:
++                    image = Image.open(rollout_root / record["frames"][step][frame_key]).convert("RGB")
++                else:
++                    endpoint = source_timestep + step * actions_per_chunk
++                    image = decode_image(stream, endpoint)
++                image = image.resize((cell, cell), Image.Resampling.LANCZOS)
++                x = label_width + column * (cell + gap)
++                canvas.paste(image, (x, y))
++                outline = "#ff8a65" if step == steps[-1] else ("#55a7ff" if generated else "#54d49b")
++                draw.rectangle((x, y, x + cell - 1, y + cell - 1), outline=outline, width=3)
++        draw.text(
++            (24, height - 34),
++            "Columns are 1-based feedback updates; each GT frame follows the same action interval.",
++            fill="#aeb9c8",
++            font=font(14),
++        )
++    output.parent.mkdir(parents=True, exist_ok=True)
++    canvas.save(output)
++
++
++def finite(values: list[float]) -> list[float]:
++    return [value for value in values if np.isfinite(value)]
++
++
++def summarize(rows: list[dict], task_id: int | None = None, late_step: int = 14) -> dict:
++    selected = [row for row in rows if task_id is None or row["task_id"] == task_id]
++    late = [row for row in selected if row["feedback_step"] == late_step]
++    paired_ids = {row["rollout_id"] for row in late}
++    paired_early = [
++        row["cosine_similarity"] for row in selected if row["rollout_id"] in paired_ids and row["feedback_step"] <= 4
++    ]
++    by_step = defaultdict(list)
++    for row in selected:
++        by_step[row["feedback_step"]].append(row["cosine_similarity"])
++    late_values = finite([row["cosine_similarity"] for row in late])
++    early_mean = float(np.mean(finite(paired_early))) if paired_early else None
++    late_mean = float(np.mean(late_values)) if late_values else None
++    return {
++        "comparable_rollouts_at_step_14": len(paired_ids),
++        "paired_step_1_to_4_mean": early_mean,
++        "step_14_mean": late_mean,
++        "step_14_minus_paired_early": late_mean - early_mean if late_mean is not None else None,
++        "mean_by_feedback_step": {
++            str(step): float(np.mean(finite(values))) for step, values in sorted(by_step.items())
++        },
++        "rollouts_by_feedback_step": {str(step): len(finite(values)) for step, values in sorted(by_step.items())},
++    }
++
++
++def write_plot(rows: list[dict], output: Path, max_step: int) -> None:
++    grouped: dict[int, dict[int, list[float]]] = defaultdict(lambda: defaultdict(list))
++    overall: dict[int, list[float]] = defaultdict(list)
++    for row in rows:
++        value = row["cosine_similarity"]
++        if np.isfinite(value):
++            grouped[row["task_id"]][row["feedback_step"]].append(value)
++            overall[row["feedback_step"]].append(value)
++
++    figure, axis = plt.subplots(figsize=(9, 5.2))
++    steps = np.arange(1, max_step + 1)
++    for task_id, color in zip(sorted(grouped), COLORS):
++        means = [np.mean(grouped[task_id][step]) if grouped[task_id][step] else np.nan for step in steps]
++        axis.plot(steps, means, color=color, linewidth=1.5, alpha=0.85, label=f"task {task_id}")
++    means = np.asarray([np.mean(overall[step]) if overall[step] else np.nan for step in steps])
++    lower = np.asarray([np.quantile(overall[step], 0.25) if overall[step] else np.nan for step in steps])
++    upper = np.asarray([np.quantile(overall[step], 0.75) if overall[step] else np.nan for step in steps])
++    axis.fill_between(steps, lower, upper, color="black", alpha=0.12, label="overall IQR")
++    axis.plot(steps, means, color="black", linewidth=2.8, marker="o", markersize=3, label="overall mean")
++    axis.axvline(4.5, color="#77818d", linestyle="--", linewidth=1)
++    minimum = min(row["cosine_similarity"] for row in rows if np.isfinite(row["cosine_similarity"]))
++    axis.set(
++        title="Closed-loop WAM action alignment",
++        xlabel="WAM feedback update (number of comparable rollouts shown below)",
++        ylabel="Cosine similarity to aligned GT action chunk",
++        ylim=(max(-1.05, minimum - 0.03), 1.01),
++        xlim=(1, max_step),
++    )
++    axis.set_xticks(steps, [f"{step}\nn={len(overall[step])}" for step in steps])
++    axis.grid(alpha=0.2)
++    axis.legend(ncol=3, fontsize=8, loc="lower left")
++    figure.tight_layout()
++    figure.savefig(output, dpi=180)
++    plt.close(figure)
++
++
++def format_score(value: float | None, signed: bool = False) -> str:
++    if value is None:
++        return "—"
++    return f"{value:+.3f}" if signed else f"{value:.3f}"
++
++
++def write_report(summary: dict, output: Path) -> None:
++    overall = summary["overall"]
++    lines = [
++        "# Closed-loop WAM feedback analysis",
++        "",
++        f"Analyzed **{summary['rollout_count']} selected autoregressive rollouts** from `{summary['rollout_root']}`. "
++        f"Each feedback update predicts {summary['actions_per_update']} actions and the next observation; that generated observation and predicted proprioception are then fed into the next update.",
++        "",
++        "## Action alignment",
++        "",
++        "Each score is the cosine similarity between a predicted 16×7 action chunk and the same 16-action interval in its source demonstration. Because demonstrations end at different lengths, support decreases with horizon and is reported explicitly in the plot and table.",
++        "",
++        f"For the **{overall['comparable_rollouts_at_step_14']} rollouts** with aligned GT actions through update 14, mean cosine similarity is "
++        f"**{format_score(overall['paired_step_1_to_4_mean'])}** over updates 1–4 and "
++        f"**{format_score(overall['step_14_mean'])}** at update 14 "
++        f"(change **{format_score(overall['step_14_minus_paired_early'], signed=True)}**). Cosine similarity measures direction, not magnitude.",
++        "",
++        "| Task | GT-aligned at update 14 | Paired updates 1–4 | Update 14 | Change |",
++        "|---:|---:|---:|---:|---:|",
++    ]
++    for task_id, values in summary["by_task"].items():
++        lines.append(
++            f"| {task_id} | {values['comparable_rollouts_at_step_14']} | "
++            f"{format_score(values['paired_step_1_to_4_mean'])} | "
++            f"{format_score(values['step_14_mean'])} | "
++            f"{format_score(values['step_14_minus_paired_early'], signed=True)} |"
++        )
++    lines.extend(
++        [
++            "",
++            "## Visual checkpoints",
++            "",
++            "The contact sheets compare generated agent and wrist views after updates 1, 2, 3, 4, and 14 with the exact source-demonstration endpoints. Only rollouts with complete generated and GT visual streams through update 14 are included.",
++            "",
++        ]
++    )
++    lines.extend(f"- [{rollout_id}]({path})" for rollout_id, path in summary["examples"].items())
++    lines.extend(
++        [
++            "",
++            "## Qualitative finding",
++            "",
++            "In all three eligible task-3 rollouts, updates 1–4 retain the coarse workspace layout and broadly follow the demonstration's camera and robot motion, although object boundaries and robot geometry are already less stable. At update 14, the agent views show smeared tabletop regions, warped robot or cabinet geometry, and displaced objects. The wrist views exhibit the strongest shift: incorrect close-up crops, missing scene elements, or nearly blank tabletop predictions. The concurrent action-cosine drop indicates that visual drift and action divergence accumulate together in these long feedback chains.",
++            "",
++            "This is direct evidence for the available long-horizon subset, but not yet a cross-task estimate: exact update-14 GT alignment exists for only three selected rollouts, all from task 3.",
++        ]
++    )
++    output.write_text("\n".join(lines) + "\n", encoding="utf-8")
++
++
++def run(rollout_root: Path, output_dir: Path, examples: int) -> None:
++    records = load_records(rollout_root)
++    rows = [row for record in records for row in action_rows(rollout_root, record, max(CHECKPOINTS))]
++    output_dir.mkdir(parents=True, exist_ok=True)
++    with (output_dir / "action_cosine_similarity.csv").open("w", newline="", encoding="utf-8") as destination:
++        writer = csv.DictWriter(destination, fieldnames=rows[0])
++        writer.writeheader()
++        writer.writerows(rows)
++    write_plot(rows, output_dir / "action_cosine_similarity.png", max(CHECKPOINTS))
++
++    row_lookup = defaultdict(dict)
++    for row in rows:
++        row_lookup[row["rollout_id"]][row["feedback_step"]] = row["cosine_similarity"]
++    eligible = [
++        record
++        for record in records
++        if all(step in row_lookup[record["rollout_id"]] for step in CHECKPOINTS)
++        and has_visual_checkpoints(record, CHECKPOINTS)
++    ]
++    if not eligible:
++        raise ValueError("no rollout has aligned action and image data through feedback update 14")
++    example_paths = {}
++    for record in eligible[:examples]:
++        name = f"{record['rollout_id']}_feedback.png"
++        render_example(
++            rollout_root,
++            record,
++            output_dir / name,
++            CHECKPOINTS,
++            row_lookup[record["rollout_id"]],
++        )
++        example_paths[record["rollout_id"]] = name
++
++    task_ids = sorted({int(record["task_id"]) for record in records})
++    actions_per_update = {int(record["actions_per_chunk"]) for record in records}
++    if len(actions_per_update) != 1:
++        raise ValueError(f"mixed action chunk sizes: {sorted(actions_per_update)}")
++    summary = {
++        "schema": "wam-feedback-qualitative-v1",
++        "rollout_root": str(rollout_root),
++        "rollout_count": len(records),
++        "actions_per_update": actions_per_update.pop(),
++        "visual_checkpoints": list(CHECKPOINTS),
++        "action_alignment": "cosine of flattened predicted action chunk and the same GT action interval",
++        "image_alignment": "generated frame k vs source observation after k action chunks",
++        "overall": summarize(rows),
++        "by_task": {str(task_id): summarize(rows, task_id) for task_id in task_ids},
++        "examples": example_paths,
++    }
++    (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
++    write_report(summary, output_dir / "report.md")
++    print(output_dir / "report.md")
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--rollout-root", required=True, type=Path)
++    parser.add_argument("--output-dir", required=True, type=Path)
++    parser.add_argument("--examples", default=3, type=int)
++    args = parser.parse_args()
++    if args.examples < 1:
++        parser.error("--examples must be positive")
++    return args
++
++
++if __name__ == "__main__":
++    args = parse_args()
++    run(
++        args.rollout_root.expanduser().resolve(),
++        args.output_dir.expanduser().resolve(),
++        args.examples,
++    )
+diff --git a/cosmos_policy/scripts/cosmos3_edge_text2frame.py b/cosmos_policy/scripts/cosmos3_edge_text2frame.py
+new file mode 100644
+index 0000000..8d1c240
+--- /dev/null
++++ b/cosmos_policy/scripts/cosmos3_edge_text2frame.py
+@@ -0,0 +1,179 @@
++"""Generate one Cosmos3-Edge frame from a LIBERO task description."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import shlex
++import subprocess
++import sys
++from pathlib import Path
++
++from cosmos_policy.config.experiment.libero_task_constants import LIBERO_SUITE_TASK_ID_TO_DESCRIPTION
++
++WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
++
++
++def resolve_prompt(prompt: str | None, suite: str | None, task_id: int | None) -> tuple[str, str]:
++    if prompt:
++        return prompt, "custom"
++    if suite is None or task_id is None:
++        raise ValueError("pass --prompt or both --suite and --task-id")
++    try:
++        description = LIBERO_SUITE_TASK_ID_TO_DESCRIPTION[suite][task_id]
++    except KeyError as error:
++        raise ValueError(f"unknown LIBERO task: suite={suite!r}, task_id={task_id}") from error
++    return description.replace("_", " "), f"{suite}_task_{task_id}"
++
++
++def build_sample(name: str, prompt: str, seed: int, resolution: str, aspect_ratio: str) -> dict:
++    return {
++        "model_mode": "text2image",
++        "name": name,
++        "prompt": prompt,
++        "seed": seed,
++        "resolution": resolution,
++        "aspect_ratio": aspect_ratio,
++        "num_frames": 1,
++    }
++
++
++def image_size(resolution: str, aspect_ratio: str) -> tuple[int, int]:
++    sizes = {
++        "256": {"1,1": (256, 256), "4,3": (256, 320), "3,4": (320, 256), "16,9": (192, 320), "9,16": (320, 192)},
++        "480": {"1,1": (640, 640), "4,3": (544, 736), "3,4": (736, 544), "16,9": (480, 832), "9,16": (832, 480)},
++    }
++    return sizes[resolution][aspect_ratio]
++
++
++def build_command(
++    checkpoint_path: Path,
++    input_path: Path,
++    output_dir: Path,
++    seed: int,
++) -> list[str]:
++    return [
++        sys.executable,
++        "-m",
++        "cosmos_framework.scripts.inference",
++        "--parallelism-preset=latency",
++        "-i",
++        str(input_path),
++        "-o",
++        str(output_dir),
++        "--checkpoint-path",
++        str(checkpoint_path),
++        f"--seed={seed}",
++        "--no-guardrails",
++    ]
++
++
++def run_diffusers(
++    checkpoint_path: Path,
++    output_dir: Path,
++    sample: dict,
++    *,
++    num_inference_steps: int,
++    guidance_scale: float,
++    flow_shift: float,
++) -> Path:
++    import torch
++    from diffusers import Cosmos3OmniPipeline
++    from diffusers.schedulers.scheduling_unipc_multistep import UniPCMultistepScheduler
++
++    pipe = Cosmos3OmniPipeline.from_pretrained(
++        checkpoint_path,
++        torch_dtype=torch.bfloat16,
++        local_files_only=True,
++        enable_safety_checker=False,
++    ).to("cuda")
++    pipe.scheduler = UniPCMultistepScheduler.from_config(
++        pipe.scheduler.config,
++        flow_shift=flow_shift,
++        use_karras_sigmas=False,
++    )
++    height, width = image_size(sample["resolution"], sample["aspect_ratio"])
++    result = pipe(
++        prompt=sample["prompt"],
++        negative_prompt="",
++        image=None,
++        num_frames=1,
++        height=height,
++        width=width,
++        fps=24,
++        num_inference_steps=num_inference_steps,
++        guidance_scale=guidance_scale,
++        enable_sound=False,
++        add_resolution_template=False,
++        add_duration_template=False,
++        enable_safety_check=False,
++        generator=torch.Generator(device="cuda").manual_seed(sample["seed"]),
++    )
++    sample_dir = output_dir / sample["name"]
++    sample_dir.mkdir(parents=True, exist_ok=True)
++    output_path = sample_dir / "vision.jpg"
++    result.video[0].save(output_path, quality=95)
++    return output_path
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--prompt")
++    parser.add_argument("--suite", choices=sorted(LIBERO_SUITE_TASK_ID_TO_DESCRIPTION))
++    parser.add_argument("--task-id", type=int)
++    parser.add_argument("--framework-root", type=Path, default=WORKSPACE_ROOT / "cosmos-framework")
++    parser.add_argument("--checkpoint-path", type=Path, default=WORKSPACE_ROOT / "weights" / "Cosmos3-Edge")
++    parser.add_argument("--output-dir", type=Path, default=WORKSPACE_ROOT / "REGEN" / "outputs" / "cosmos3_edge")
++    parser.add_argument("--backend", choices=("diffusers", "framework"), default="diffusers")
++    parser.add_argument("--resolution", choices=("256", "480"), default="256")
++    parser.add_argument("--aspect-ratio", choices=("1,1", "4,3", "3,4", "16,9", "9,16"), default="1,1")
++    parser.add_argument("--seed", type=int, default=0)
++    parser.add_argument("--num-inference-steps", type=int, default=20)
++    parser.add_argument("--guidance-scale", type=float, default=4.0)
++    parser.add_argument("--flow-shift", type=float, default=3.0)
++    parser.add_argument("--dry-run", action="store_true")
++    return parser.parse_args()
++
++
++def main() -> None:
++    args = parse_args()
++    prompt, name = resolve_prompt(args.prompt, args.suite, args.task_id)
++    framework_root = args.framework_root.resolve()
++    checkpoint_path = args.checkpoint_path.resolve()
++    output_dir = args.output_dir.resolve()
++    if not (framework_root / "cosmos_framework").is_dir():
++        raise SystemExit(f"Cosmos framework not found: {framework_root}")
++    if not (checkpoint_path / "model_index.json").is_file():
++        raise SystemExit(f"Cosmos3-Edge checkpoint not found: {checkpoint_path}")
++
++    input_dir = output_dir / "inputs"
++    input_dir.mkdir(parents=True, exist_ok=True)
++    input_path = input_dir / f"{name}.json"
++    sample = build_sample(name, prompt, args.seed, args.resolution, args.aspect_ratio)
++    input_path.write_text(json.dumps(sample, indent=2) + "\n")
++
++    if args.dry_run:
++        print(json.dumps({"backend": args.backend, "checkpoint": str(checkpoint_path), **sample}, indent=2))
++        return
++    if args.backend == "diffusers":
++        output_path = run_diffusers(
++            checkpoint_path,
++            output_dir,
++            sample,
++            num_inference_steps=args.num_inference_steps,
++            guidance_scale=args.guidance_scale,
++            flow_shift=args.flow_shift,
++        )
++        print(f"Saved frame to {output_path}")
++        return
++
++    command = build_command(checkpoint_path, input_path, output_dir, args.seed)
++    print(shlex.join(command))
++    env = os.environ.copy()
++    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(framework_root), env.get("PYTHONPATH"))))
++    subprocess.run(command, cwd=framework_root, env=env, check=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/cosmos_policy/scripts/generate_qwen_wam_rollouts.py b/cosmos_policy/scripts/generate_qwen_wam_rollouts.py
+new file mode 100644
+index 0000000..c2dcede
+--- /dev/null
++++ b/cosmos_policy/scripts/generate_qwen_wam_rollouts.py
+@@ -0,0 +1,717 @@
++#!/usr/bin/env python3
++"""Run short Cosmos WAM rollouts from Qwen or ground-truth LIBERO frames."""
++
++import argparse
++import io
++import json
++import random
++from pathlib import Path
++
++import h5py
++import numpy as np
++from PIL import Image
++
++from cosmos_policy.config.experiment.libero_task_constants import LIBERO_SUITE_TASK_ID_TO_DESCRIPTION
++
++
++REPO = Path(__file__).resolve().parents[2]
++WORKSPACE = REPO.parent
++TEACHER_EVAL_TASKS = {
++    0: "put the bowl on the plate",
++    1: "put the wine bottle on the rack",
++    2: "open the top drawer and put the bowl inside",
++    3: "put the cream cheese in the bowl",
++    4: "put the wine bottle on top of the cabinet",
++    5: "push the plate to the front of the stove",
++}
++LIBERO_GOAL_BASE_TASKS = {
++    task_id: LIBERO_SUITE_TASK_ID_TO_DESCRIPTION["libero_goal"][task_id].replace("_", " ")
++    for task_id in range(6)
++}
++TASK_SETS = {
++    "teacher_eval": TEACHER_EVAL_TASKS,
++    "libero_goal_base": LIBERO_GOAL_BASE_TASKS,
++}
++# Preserve the historical teacher-generation ordering unless explicitly overridden.
++TASKS = TEACHER_EVAL_TASKS
++ROLLOUTS_PER_TASK = 10
++
++
++def load_qwen_rows(root: Path) -> list[dict]:
++    metadata = root / "metadata.jsonl"
++    paths = [metadata] if metadata.is_file() else sorted((root / "shards").glob("shard_*.jsonl"))
++    return [json.loads(line) for path in paths for line in path.open()]
++
++
++def proprio_settings(args: argparse.Namespace) -> dict:
++    """Separate the origin of the initial state from subsequent WAM feedback."""
++    manifest = getattr(args, "qwen_proprio_manifest", None)
++    if manifest is not None and args.source != "qwen":
++        raise ValueError("--qwen-proprio-manifest requires --source qwen")
++    if manifest is not None and args.no_proprio:
++        raise ValueError("--qwen-proprio-manifest cannot be combined with --no-proprio")
++    observed = args.source in ("ground_truth", "sampled_ground_truth") and not args.no_proprio
++    generated = manifest is not None
++    propagate = observed or generated or getattr(args, "propagate_predicted_proprio", False)
++    return {
++        "uses_observed_proprio": observed,
++        "uses_generated_proprio": generated,
++        "initial_proprio_source": "observed" if observed else "generated" if generated else "neutral",
++        "propagate_predicted_proprio": propagate,
++        "autoregressive_feedback": "images_and_predicted_proprio" if propagate else "images_only",
++        "qwen_proprio_manifest": str(manifest) if manifest is not None else None,
++    }
++
++
++def load_qwen_proprio_rows(path: Path, qwen_root: Path, selected: list[dict]) -> dict[str, dict]:
++    """Load numeric generated-state sidecars and match them to selected image pairs."""
++    sidecars = {}
++    with path.open() as source:
++        for line_number, line in enumerate(source, 1):
++            record = json.loads(line)
++            sample_id = record.get("sample_id")
++            if not isinstance(sample_id, str) or not sample_id or sample_id in sidecars:
++                raise ValueError(f"{path}:{line_number}: missing or duplicate sample_id {sample_id!r}")
++            state = np.asarray(record.get("proprio"), dtype=np.float32)
++            if state.shape != (9,) or not np.isfinite(state).all():
++                raise ValueError(f"{sample_id}: generated proprio must be 9 finite values")
++            if record.get("quaternion_order") != "xyzw":
++                raise ValueError(f"{sample_id}: generated proprio must declare quaternion_order=xyzw")
++            if not np.isclose(np.linalg.norm(state[5:9]), 1.0, atol=1e-3, rtol=0):
++                raise ValueError(f"{sample_id}: generated proprio quaternion must have unit norm")
++            if record.get("uses_observed_proprio", False):
++                raise ValueError(f"{sample_id}: Qwen sidecar proprio must be generated, not observed")
++            sidecars[sample_id] = record
++    for row in selected:
++        sample_id = row["sample_id"]
++        if sample_id not in sidecars:
++            raise ValueError(f"{sample_id}: no generated proprio in {path}")
++        record = sidecars[sample_id]
++        if record.get("task_id") != row["task_id"]:
++            raise ValueError(f"{sample_id}: sidecar task_id does not match Qwen image record")
++        if "task_description" in record and "task_description" in row:
++            if record["task_description"] != row["task_description"]:
++                raise ValueError(f"{sample_id}: sidecar task description does not match Qwen image record")
++        for key in ("primary_image", "wrist_image"):
++            if key in record and (qwen_root / record[key]).resolve() != (qwen_root / row[key]).resolve():
++                raise ValueError(f"{sample_id}: sidecar {key} does not match Qwen image record")
++    return {row["sample_id"]: sidecars[row["sample_id"]] for row in selected}
++
++
++def check_proprio_settings(record: dict, expected: dict, context: str) -> None:
++    initial_source = record.get(
++        "initial_proprio_source", "observed" if record.get("uses_observed_proprio") else "neutral"
++    )
++    if (
++        initial_source != expected["initial_proprio_source"]
++        or record.get("autoregressive_feedback") != expected["autoregressive_feedback"]
++        or record.get("qwen_proprio_manifest") != expected["qwen_proprio_manifest"]
++    ):
++        raise ValueError(f"{context}: rollout uses different proprioception settings; use matching flags and a separate output")
++
++
++def check_qwen_image_orientation(record: dict, expected: str | None, context: str) -> None:
++    # Historical Qwen records predate this field and used the extra vertical flip.
++    if expected is not None and record.get("qwen_image_orientation", "legacy-flipped") != expected:
++        raise ValueError(f"{context}: rollout uses a different Qwen image orientation; use matching flags and a separate output")
++
++
++def load_sampled_rows(root: Path, task_id: int, count: int) -> list[dict]:
++    rows = [json.loads(line) for line in (root / "manifest.jsonl").open()]
++    selected = [row for row in rows if row["task_id"] == task_id]
++    if len(selected) != count:
++        raise ValueError(f"task {task_id}: expected {count} sampled frames, found {len(selected)}")
++    for row in selected:
++        for key in ("primary_image", "wrist_image"):
++            if not (root / row[key]).is_file():
++                raise FileNotFoundError(root / row[key])
++    return selected
++
++
++def select_rows(rows: list[dict], task_id: int, seed: int, count: int) -> list[dict]:
++    candidates = [row for row in rows if row["task_id"] == task_id]
++    if len(candidates) < count:
++        raise ValueError(f"task {task_id}: need {count} Qwen pairs, found {len(candidates)}")
++    return random.Random(seed + task_id).sample(candidates, count)
++
++
++def select_ground_truth_rows(root: Path, task_id: int, seed: int, count: int) -> list[dict]:
++    path = root / f"{TASKS[task_id].replace(' ', '_')}_demo.hdf5"
++    if not path.is_file():
++        raise FileNotFoundError(path)
++    candidates = []
++    with h5py.File(path, "r") as source:
++        for demo_key, demo in source["data"].items():
++            timesteps = len(demo["robot_states"])
++            candidates.extend(
++                {"hdf5": path, "demo_key": demo_key, "timestep": timestep}
++                for timestep in range(timesteps)
++            )
++    if len(candidates) < count:
++        raise ValueError(f"task {task_id}: need {count} ground-truth frames, found {len(candidates)}")
++    return random.Random(seed + task_id).sample(candidates, count)
++
++
++def select_ground_truth_episode_starts(root: Path, task_id: int, seed: int, count: int) -> list[dict]:
++    path = root / f"{TASKS[task_id].replace(' ', '_')}_demo.hdf5"
++    if not path.is_file():
++        raise FileNotFoundError(path)
++    with h5py.File(path, "r") as source:
++        candidates = [
++            {"hdf5": path, "demo_key": demo_key, "timestep": 0}
++            for demo_key in source["data"]
++        ]
++    if len(candidates) < count:
++        raise ValueError(f"task {task_id}: need {count} demonstrations, found {len(candidates)}")
++    return random.Random(seed + task_id).sample(candidates, count)
++
++
++def load_ground_truth_frame(row: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    with h5py.File(row["hdf5"], "r") as source:
++        demo = source[f"data/{row['demo_key']}"]
++        timestep = row["timestep"]
++        primary = np.asarray(
++            Image.open(io.BytesIO(demo["obs/agentview_rgb_jpeg"][timestep].tobytes())).convert("RGB")
++        )
++        wrist = np.asarray(
++            Image.open(io.BytesIO(demo["obs/eye_in_hand_rgb_jpeg"][timestep].tobytes())).convert("RGB")
++        )
++        proprio = np.asarray(demo["robot_states"][timestep], dtype=np.float32)
++    if proprio.shape != (9,):
++        raise ValueError(f"expected 9-D proprio, got {proprio.shape}")
++    return primary, wrist, proprio
++
++
++def save_rgb(array: np.ndarray, path: Path) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    Image.fromarray(np.asarray(array, dtype=np.uint8), "RGB").save(path, quality=95, subsampling=0)
++
++
++def write_continual_learning_hdf5(args: argparse.Namespace, task_id: int, records: list[dict]) -> Path:
++    """Write one loader-native task HDF5 containing the synthetic demos."""
++    destination = args.output / "cl_replay" / f"{TASKS[task_id].replace(' ', '_')}_demo.hdf5"
++    partial = destination.with_suffix(".partial.hdf5")
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    jpeg_dtype = h5py.vlen_dtype(np.dtype("uint8"))
++    with h5py.File(partial, "w") as output:
++        output.attrs["task_description"] = TASKS[task_id]
++        output.attrs["synthetic_teacher_rollout"] = np.bool_(True)
++        output.attrs["uses_observed_proprio"] = np.bool_(records[0]["uses_observed_proprio"])
++        for key in ("initial_proprio_source", "autoregressive_feedback"):
++            if key in records[0]:
++                output.attrs[key] = records[0][key]
++        data = output.create_group("data")
++        for demo_index, record in enumerate(records):
++            chunks = record["chunks"]
++            actions = np.load(args.output / record["actions"]).reshape(-1, 7)
++            actions = np.concatenate((actions, actions[-1:]), axis=0).astype(np.float32)
++            keyframe_proprio = np.load(args.output / record["proprio"])
++            proprio = np.concatenate(
++                tuple(np.repeat(keyframe_proprio[i : i + 1], 16, axis=0) for i in range(chunks))
++                + (keyframe_proprio[-1:],),
++                axis=0,
++            ).astype(np.float32)
++            primary_keyframes = [
++                np.frombuffer((args.output / frame["primary_image"]).read_bytes(), dtype=np.uint8)
++                for frame in record["frames"]
++            ]
++            wrist_keyframes = [
++                np.frombuffer((args.output / frame["wrist_image"]).read_bytes(), dtype=np.uint8)
++                for frame in record["frames"]
++            ]
++            primary = [primary_keyframes[min(i // 16, chunks)] for i in range(len(actions))]
++            wrist = [wrist_keyframes[min(i // 16, chunks)] for i in range(len(actions))]
++
++            demo = data.create_group(f"demo_{demo_index}")
++            demo.attrs["task_description"] = TASKS[task_id]
++            demo.attrs["success"] = np.bool_(record.get("terminated_by_value", True))
++            demo.attrs["source_sample_id"] = record.get(
++                "source_sample_id", f"{record['source_demo']}@{record['source_timestep']}"
++            )
++            demo.attrs["source_progress"] = record.get("source_progress", 0.0)
++            obs = demo.create_group("obs")
++            primary_dataset = obs.create_dataset("agentview_rgb_jpeg", shape=(len(primary),), dtype=jpeg_dtype)
++            wrist_dataset = obs.create_dataset("eye_in_hand_rgb_jpeg", shape=(len(wrist),), dtype=jpeg_dtype)
++            for frame_index, (primary_jpeg, wrist_jpeg) in enumerate(zip(primary, wrist)):
++                primary_dataset[frame_index] = primary_jpeg
++                wrist_dataset[frame_index] = wrist_jpeg
++            demo.create_dataset("robot_states", data=proprio)
++            demo.create_dataset("actions", data=actions)
++            dones = np.zeros(len(actions), dtype=np.uint8)
++            rewards = np.zeros(len(actions), dtype=np.uint8)
++            dones[-1] = rewards[-1] = 1
++            demo.create_dataset("dones", data=dones)
++            demo.create_dataset("rewards", data=rewards)
++    partial.replace(destination)
++    return destination
++
++
++def run(args: argparse.Namespace) -> None:
++    proprio_config = proprio_settings(args)
++    qwen_orientation = getattr(args, "qwen_image_orientation", "dataset") if args.source == "qwen" else None
++    flip_qwen_images = qwen_orientation == "legacy-flipped"
++    uses_observed_proprio = proprio_config["uses_observed_proprio"]
++    qwen_proprio = {}
++    if args.source == "qwen":
++        selected = select_rows(load_qwen_rows(args.qwen_data), args.task_id, args.seed, args.rollouts_per_task)
++        for row in selected:
++            for key in ("primary_image", "wrist_image"):
++                if not (args.qwen_data / row[key]).is_file():
++                    raise FileNotFoundError(args.qwen_data / row[key])
++        selected_ids = [row["sample_id"] for row in selected]
++        if proprio_config["uses_generated_proprio"]:
++            qwen_proprio = load_qwen_proprio_rows(args.qwen_proprio_manifest, args.qwen_data, selected)
++    elif args.source == "ground_truth":
++        selector = select_ground_truth_episode_starts if args.full_demonstrations else select_ground_truth_rows
++        selected = selector(args.demo_data, args.task_id, args.seed, args.rollouts_per_task)
++        selected_ids = [f"{row['demo_key']}@{row['timestep']}" for row in selected]
++    else:
++        selected = load_sampled_rows(args.sample_data, args.task_id, args.rollouts_per_task)
++        selected_ids = [row["sample_id"] for row in selected]
++    if args.dry_run:
++        print(json.dumps({"task_id": args.task_id, "source": args.source, "selected": selected_ids,
++                          "qwen_image_orientation": qwen_orientation, **proprio_config}, indent=2))
++        return
++
++    import torch
++
++    from cosmos_policy.experiments.robot.cosmos_utils import (
++        get_action,
++        get_future_state_prediction,
++        get_model,
++        get_value_prediction,
++        init_t5_text_embeddings_cache,
++        load_dataset_stats,
++    )
++    from cosmos_policy.experiments.robot.libero.run_libero_eval import PolicyEvalConfig
++    from cosmos_policy.utils.utils import set_seed_everywhere
++
++    set_seed_everywhere(args.seed)
++    init_t5_text_embeddings_cache(str(args.t5_embeddings))
++    stats = load_dataset_stats(str(args.dataset_stats))
++    neutral_proprio = (stats["proprio_min"] + stats["proprio_max"]) / 2
++    cfg = PolicyEvalConfig(
++        config="cosmos_predict2_2b_480p_libero_base_stage_inference_only",
++        ckpt_path=str(args.checkpoint),
++        config_file="cosmos_policy/config/config.py",
++        use_third_person_image=True,
++        use_wrist_image=True,
++        # Initial-state provenance and future feedback are selected independently.
++        use_proprio=True,
++        normalize_proprio=True,
++        unnormalize_actions=True,
++        trained_with_image_aug=True,
++        use_jpeg_compression=True,
++        chunk_size=16,
++        num_open_loop_steps=16,
++        deterministic=True,
++        randomize_seed=False,
++        use_variance_scale=False,
++        num_denoising_steps_action=args.denoising_steps,
++    )
++    model, model_config = get_model(cfg)
++    torch.backends.cudnn.benchmark = False
++    if model_config.dataloader_train.dataset.chunk_size != 16:
++        raise ValueError(f"checkpoint action chunk is {model_config.dataloader_train.dataset.chunk_size}, expected 16")
++
++    task_dir = args.output / f"task_{args.task_id}"
++    manifests = []
++    for rollout_index, row in enumerate(selected):
++        output_index = args.rollout_index_offset + rollout_index
++        rollout_dir = task_dir / f"rollout_{output_index:02d}"
++        record_path = rollout_dir / "metadata.json"
++        if record_path.is_file():
++            existing = json.loads(record_path.read_text())
++            check_proprio_settings(existing, proprio_config, str(record_path))
++            check_qwen_image_orientation(existing, qwen_orientation, str(record_path))
++            manifests.append(existing)
++            continue
++
++        if args.source == "qwen":
++            primary_upright = np.asarray(Image.open(args.qwen_data / row["primary_image"]).convert("RGB"))
++            wrist_upright = np.asarray(Image.open(args.qwen_data / row["wrist_image"]).convert("RGB"))
++            # Qwen's physical-paired corpus already uses the corrected HDF5 orientation.
++            model_primary = np.ascontiguousarray(np.flipud(primary_upright)) if flip_qwen_images else primary_upright.copy()
++            model_wrist = np.ascontiguousarray(np.flipud(wrist_upright)) if flip_qwen_images else wrist_upright.copy()
++            initial_proprio = (
++                np.asarray(qwen_proprio[row["sample_id"]]["proprio"], dtype=np.float32)
++                if qwen_proprio else neutral_proprio.copy()
++            )
++        elif args.source == "ground_truth":
++            primary_upright, wrist_upright, initial_proprio = load_ground_truth_frame(row)
++            model_primary = primary_upright.copy()
++            model_wrist = wrist_upright.copy()
++            if not uses_observed_proprio:
++                initial_proprio = neutral_proprio.copy()
++        else:
++            primary_upright = np.asarray(Image.open(args.sample_data / row["primary_image"]).convert("RGB"))
++            wrist_upright = np.asarray(Image.open(args.sample_data / row["wrist_image"]).convert("RGB"))
++            model_primary = primary_upright.copy()
++            model_wrist = wrist_upright.copy()
++            if uses_observed_proprio:
++                with h5py.File(row["source_hdf5"], "r") as source:
++                    initial_proprio = np.asarray(
++                        source[f"data/{row['source_demo']}/robot_states"][row["source_timestep"]],
++                        dtype=np.float32,
++                    )
++            else:
++                initial_proprio = neutral_proprio.copy()
++        if initial_proprio.shape != (9,):
++            raise ValueError(f"expected 9-D proprio, got {initial_proprio.shape}")
++        save_rgb(primary_upright, rollout_dir / "frame_00_primary.jpg")
++        save_rgb(wrist_upright, rollout_dir / "frame_00_wrist.jpg")
++
++        observation = {
++            "primary_image": model_primary,
++            "wrist_image": model_wrist,
++            "proprio": initial_proprio,
++        }
++        action_chunks, values, proprio_states = [], [], [initial_proprio]
++        max_chunks = args.max_chunks if args.full_demonstrations else args.chunks
++        success_streak = 0
++        for chunk in range(max_chunks):
++            chunk_seed = args.seed + args.task_id * 10000 + output_index * max_chunks + chunk
++            result = get_action(
++                cfg,
++                model,
++                stats,
++                observation,
++                TASKS[args.task_id],
++                seed=chunk_seed,
++                randomize_seed=False,
++                num_denoising_steps_action=args.denoising_steps,
++                generate_future_state_and_value_in_parallel=not args.action_conditioned_future,
++            )
++            actions = np.asarray(result["actions"], dtype=np.float32)
++            if actions.shape != (16, 7):
++                raise ValueError(f"unexpected action shape {actions.shape}")
++            if args.action_conditioned_future:
++                future_result = get_future_state_prediction(
++                    cfg,
++                    model=model,
++                    data_batch=result["data_batch"],
++                    generated_latent_with_action=result["generated_latent"],
++                    orig_clean_latent_frames=result["orig_clean_latent_frames"],
++                    future_proprio_latent_idx=result["latent_indices"]["future_proprio_latent_idx"],
++                    future_wrist_image_latent_idx=result["latent_indices"]["future_wrist_image_latent_idx"],
++                    future_wrist_image2_latent_idx=result["latent_indices"]["future_wrist_image2_latent_idx"],
++                    future_image_latent_idx=result["latent_indices"]["future_image_latent_idx"],
++                    future_image2_latent_idx=result["latent_indices"]["future_image2_latent_idx"],
++                    seed=chunk_seed,
++                    randomize_seed=False,
++                    num_denoising_steps_future_state=args.future_denoising_steps,
++                    dataset_stats=stats,
++                )
++                future = future_result["future_image_predictions"]
++                predicted_proprio = future_result["future_proprio_prediction"]
++            else:
++                future = result["future_image_predictions"]
++                predicted_proprio = result["future_proprio_prediction"]
++            value = float(result["value_prediction"])
++            if args.full_demonstrations:
++                value = float(
++                    get_value_prediction(
++                        cfg,
++                        model=model,
++                        data_batch=result["data_batch"],
++                        future_state_samples_list=future_result["future_state_samples_list"],
++                        seed=chunk_seed,
++                        randomize_seed=False,
++                        num_denoising_steps_value=args.value_denoising_steps,
++                    )["value_prediction"]
++                )
++            primary_model = np.asarray(future["future_image"], dtype=np.uint8)
++            wrist_model = np.asarray(future["future_wrist_image"], dtype=np.uint8)
++            display_primary = np.ascontiguousarray(np.flipud(primary_model)) if flip_qwen_images else primary_model
++            display_wrist = np.ascontiguousarray(np.flipud(wrist_model)) if flip_qwen_images else wrist_model
++            save_rgb(display_primary, rollout_dir / f"frame_{chunk + 1:02d}_primary.jpg")
++            save_rgb(display_wrist, rollout_dir / f"frame_{chunk + 1:02d}_wrist.jpg")
++            action_chunks.append(actions)
++            values.append(value)
++            next_proprio = (
++                neutral_proprio.copy()
++                if not proprio_config["propagate_predicted_proprio"]
++                else np.asarray(predicted_proprio, dtype=np.float32)
++            )
++            proprio_states.append(next_proprio)
++            observation = {
++                "primary_image": primary_model,
++                "wrist_image": wrist_model,
++                "proprio": next_proprio,
++                "skip_image_aug": True,
++            }
++            del result
++            if args.action_conditioned_future:
++                del future_result
++            success_streak = success_streak + 1 if value >= args.stop_value else 0
++            if args.full_demonstrations and success_streak >= args.stop_value_consecutive:
++                break
++
++        actual_chunks = len(action_chunks)
++        terminated_by_value = args.full_demonstrations and success_streak >= args.stop_value_consecutive
++        actions_path = rollout_dir / "actions.npy"
++        values_path = rollout_dir / "values.npy"
++        proprio_path = rollout_dir / "proprio.npy"
++        np.save(actions_path, np.stack(action_chunks))
++        np.save(values_path, np.asarray(values, dtype=np.float32))
++        np.save(proprio_path, np.stack(proprio_states))
++        record = {
++            "rollout_id": f"task_{args.task_id}_rollout_{output_index:02d}",
++            "task_id": args.task_id,
++            "task_description": TASKS[args.task_id],
++            "chunks": actual_chunks,
++            "actions_per_chunk": 16,
++            "action_dim": 7,
++            "actions": str(actions_path.relative_to(args.output)),
++            "values": str(values_path.relative_to(args.output)),
++            "proprio": str(proprio_path.relative_to(args.output)),
++            "frames": [
++                {
++                    "primary_image": str((rollout_dir / f"frame_{i:02d}_primary.jpg").relative_to(args.output)),
++                    "wrist_image": str((rollout_dir / f"frame_{i:02d}_wrist.jpg").relative_to(args.output)),
++                }
++                for i in range(actual_chunks + 1)
++            ],
++            "source": args.source,
++            "qwen_image_orientation": qwen_orientation,
++            **proprio_config,
++            "future_generation": (
++                "action_conditioned_sequential" if args.action_conditioned_future else "joint_parallel"
++            ),
++            "seed": args.seed,
++            "checkpoint": str(args.checkpoint),
++            "terminated_by_value": terminated_by_value,
++            "termination_reason": "value_threshold" if terminated_by_value else "chunk_limit",
++            "stop_value": args.stop_value,
++            "stop_value_consecutive": args.stop_value_consecutive,
++        }
++        if args.source == "qwen":
++            record.update(qwen_sample_id=row["sample_id"], qwen_progress=row["progress"])
++            if qwen_proprio:
++                sidecar = qwen_proprio[row["sample_id"]]
++                record["generated_proprio_provenance"] = {
++                    key: sidecar[key] for key in (
++                        "sample_id", "task_id", "proprio_source", "quaternion_order", "prediction_checkpoint"
++                    ) if key in sidecar
++                }
++        elif args.source == "ground_truth":
++            record.update(
++                source_hdf5=str(row["hdf5"]),
++                source_demo=row["demo_key"],
++                source_timestep=row["timestep"],
++            )
++            if args.full_demonstrations:
++                record["continual_learning_hdf5"] = str(
++                    Path("cl_replay") / f"{TASKS[args.task_id].replace(' ', '_')}_demo.hdf5"
++                )
++        else:
++            record.update(
++                source_sample_id=row["sample_id"],
++                source_progress=row["progress"],
++                source_sampling_band=row["sampling_band"],
++                source_hdf5=row["source_hdf5"],
++                source_demo=row["source_demo"],
++                source_timestep=row["source_timestep"],
++                continual_learning_hdf5=str(
++                    Path("cl_replay") / f"{TASKS[args.task_id].replace(' ', '_')}_demo.hdf5"
++                ),
++            )
++        record_path.write_text(json.dumps(record, indent=2) + "\n")
++        manifests.append(record)
++        print(record["rollout_id"], flush=True)
++
++    if args.skip_task_finalize:
++        return
++    task_dir.mkdir(parents=True, exist_ok=True)
++    with (task_dir / "manifest.jsonl").open("w") as destination:
++        for record in manifests:
++            destination.write(json.dumps(record) + "\n")
++    if args.source == "sampled_ground_truth" or args.full_demonstrations:
++        cl_path = write_continual_learning_hdf5(args, args.task_id, manifests)
++        print(f"continual-learning replay: {cl_path}", flush=True)
++
++
++def finalize(args: argparse.Namespace) -> None:
++    records = []
++    proprio_config = proprio_settings(args)
++    qwen_orientation = getattr(args, "qwen_image_orientation", "dataset") if args.source == "qwen" else None
++    for task_id in TASKS:
++        manifest = args.output / f"task_{task_id}/manifest.jsonl"
++        rows = [json.loads(line) for line in manifest.open()]
++        if len(rows) != args.rollouts_per_task:
++            raise ValueError(f"{manifest}: expected {args.rollouts_per_task} rollouts, found {len(rows)}")
++        for row in rows:
++            check_proprio_settings(row, proprio_config, row["rollout_id"])
++            check_qwen_image_orientation(row, qwen_orientation, row["rollout_id"])
++            actions = np.load(args.output / row["actions"])
++            chunks = row["chunks"]
++            if actions.shape != (chunks, 16, 7):
++                raise ValueError(f"{row['rollout_id']}: invalid actions {actions.shape}")
++            proprio = np.load(args.output / row["proprio"])
++            if proprio.shape != (chunks + 1, 9):
++                raise ValueError(f"{row['rollout_id']}: invalid proprio {proprio.shape}")
++            if len(row["frames"]) != chunks + 1:
++                raise ValueError(f"{row['rollout_id']}: invalid frame count {len(row['frames'])}")
++            for frame in row["frames"]:
++                for key in ("primary_image", "wrist_image"):
++                    with Image.open(args.output / frame[key]) as image:
++                        image.verify()
++        records.extend(rows)
++    with (args.output / "manifest.jsonl").open("w") as destination:
++        for record in records:
++            destination.write(json.dumps(record) + "\n")
++    summary = {
++        "schema": f"{args.source}-to-cosmos-wam-rollouts-v1",
++        "source": args.source,
++        "qwen_image_orientation": qwen_orientation,
++        "tasks": len(TASKS),
++        "rollouts_per_task": args.rollouts_per_task,
++        "rollouts": len(records),
++        "autoregressive_chunks": "variable" if args.full_demonstrations else args.chunks,
++        "max_chunks": args.max_chunks if args.full_demonstrations else args.chunks,
++        "actions_shape_per_rollout": ["variable" if args.full_demonstrations else args.chunks, 16, 7],
++        "future_image_pairs_per_rollout": "variable" if args.full_demonstrations else args.chunks,
++        "value_terminated_rollouts": sum(row.get("terminated_by_value", False) for row in records),
++        "stop_value": args.stop_value,
++        "stop_value_consecutive": args.stop_value_consecutive,
++        "future_generation": (
++            "action_conditioned_sequential" if args.action_conditioned_future else "joint_parallel"
++        ),
++        **proprio_config,
++        "checkpoint": str(args.checkpoint),
++    }
++    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    (args.output / "READY").touch()
++    print(json.dumps(summary, indent=2))
++
++
++def topup_finalize(args: argparse.Namespace) -> None:
++    selections = {}
++    attempts = {}
++    for task_id in TASKS:
++        paths = sorted(
++            (args.output / f"task_{task_id}").glob("rollout_*/metadata.json"),
++            key=lambda path: int(path.parent.name.rsplit("_", 1)[1]),
++        )
++        records = [json.loads(path.read_text()) for path in paths]
++        successful = [record for record in records if record.get("terminated_by_value")]
++        if len(successful) < args.rollouts_per_task:
++            raise ValueError(
++                f"task {task_id}: need {args.rollouts_per_task} successful rollouts, found {len(successful)}"
++            )
++        selections[task_id] = successful[: args.rollouts_per_task]
++        attempts[task_id] = len(records)
++
++    combined = []
++    for task_id, records in selections.items():
++        task_dir = args.output / f"task_{task_id}"
++        with (task_dir / "manifest.jsonl").open("w") as destination:
++            for record in records:
++                destination.write(json.dumps(record) + "\n")
++        write_continual_learning_hdf5(args, task_id, records)
++        combined.extend(records)
++    with (args.output / "manifest.jsonl").open("w") as destination:
++        for record in combined:
++            destination.write(json.dumps(record) + "\n")
++    summary = {
++        "schema": "ground-truth-start-to-cosmos-wam-full-replay-v1",
++        "tasks": len(TASKS),
++        "successful_rollouts_per_task": args.rollouts_per_task,
++        "successful_rollouts": len(combined),
++        "attempts_per_task": attempts,
++        "stop_value": args.stop_value,
++        "stop_value_consecutive": args.stop_value_consecutive,
++        "checkpoint": str(args.checkpoint),
++    }
++    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    (args.output / "READY").touch()
++    print(json.dumps(summary, indent=2))
++
++
++def main() -> None:
++    global TASKS
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("mode", choices=("run", "finalize", "topup_finalize"))
++    parser.add_argument("--task-id", type=int, choices=TASKS)
++    parser.add_argument("--task-set", choices=TASK_SETS, default="teacher_eval")
++    parser.add_argument("--source", choices=("qwen", "ground_truth", "sampled_ground_truth"), default="qwen")
++    parser.add_argument("--no-proprio", action="store_true")
++    parser.add_argument("--qwen-data", type=Path, default=WORKSPACE / "data/qwen_image_edit_wam_eval_r32_e11_stages_0_75")
++    parser.add_argument("--qwen-image-orientation", choices=("dataset", "legacy-flipped"), default="dataset",
++                        help="dataset preserves Qwen's HDF5-trained image orientation; legacy-flipped reproduces the historical extra vertical flip")
++    parser.add_argument("--qwen-proprio-manifest", type=Path, help="Generated 9-D xyzw state JSONL keyed by Qwen sample_id; enables predicted-state feedback")
++    parser.add_argument("--propagate-predicted-proprio", action="store_true", help="Feed WAM-predicted future proprioception forward, retaining the selected initial state")
++    parser.add_argument("--demo-data", type=Path, default=REPO / "LIBERO-Cosmos-Policy/success_only/libero_goal_regen")
++    parser.add_argument("--sample-data", type=Path, default=WORKSPACE / "data/libero_teacher_seed_frames_weighted_v1")
++    parser.add_argument("--output", type=Path)
++    parser.add_argument("--checkpoint", type=Path, default=WORKSPACE / "weights/Libero-goal/base-stage/model.pt")
++    parser.add_argument("--dataset-stats", type=Path, default=WORKSPACE / "weights/Libero-goal/base-stage/dataset_statistics.json")
++    parser.add_argument("--t5-embeddings", type=Path, default=REPO / "LIBERO-Cosmos-Policy/success_only/t5_embeddings.pkl")
++    parser.add_argument("--chunks", type=int, default=3)
++    parser.add_argument("--full-demonstrations", action="store_true")
++    parser.add_argument("--max-chunks", type=int, default=40)
++    parser.add_argument("--rollouts-per-task", type=int, default=ROLLOUTS_PER_TASK)
++    parser.add_argument("--rollout-index-offset", type=int, default=0)
++    parser.add_argument("--skip-task-finalize", action="store_true")
++    parser.add_argument("--denoising-steps", type=int, default=5)
++    parser.add_argument("--action-conditioned-future", action="store_true")
++    parser.add_argument("--future-denoising-steps", type=int, default=1)
++    parser.add_argument("--value-denoising-steps", type=int, default=1)
++    parser.add_argument("--stop-value", type=float, default=0.98)
++    parser.add_argument("--stop-value-consecutive", type=int, default=2)
++    parser.add_argument("--seed", type=int, default=195)
++    parser.add_argument("--dry-run", action="store_true")
++    args = parser.parse_args()
++    TASKS = TASK_SETS[args.task_set]
++    try:
++        proprio_settings(args)
++    except ValueError as error:
++        parser.error(str(error))
++    if args.qwen_proprio_manifest is not None:
++        args.qwen_proprio_manifest = args.qwen_proprio_manifest.resolve()
++        if not args.qwen_proprio_manifest.is_file():
++            parser.error("--qwen-proprio-manifest must be an existing JSONL file")
++    if args.mode == "run" and args.task_id is None:
++        parser.error("--task-id is required for run mode")
++    if min(
++        args.chunks,
++        args.max_chunks,
++        args.denoising_steps,
++        args.future_denoising_steps,
++        args.value_denoising_steps,
++        args.rollouts_per_task,
++        args.stop_value_consecutive,
++    ) < 1:
++        parser.error("chunk counts, denoising steps, and rollout count must be positive")
++    if not 0 <= args.stop_value <= 1:
++        parser.error("--stop-value must be between zero and one")
++    if args.full_demonstrations and (
++        args.source != "ground_truth" or args.no_proprio or not args.action_conditioned_future
++    ):
++        parser.error("full demonstrations require ground-truth starts, proprio, and action-conditioned futures")
++    if args.output is None:
++        if args.source == "qwen":
++            name = "qwen_image_cosmos_generations"
++        elif args.source == "sampled_ground_truth":
++            name = "libero_teacher_synthetic_cl_rollouts"
++        else:
++            name = "libero_gt_no_proprio_cosmos_generations" if args.no_proprio else "libero_gt_cosmos_generations"
++        args.output = WORKSPACE / "outputs" / name
++    for key in ("qwen_data", "demo_data", "sample_data", "output", "checkpoint", "dataset_stats", "t5_embeddings"):
++        setattr(args, key, getattr(args, key).resolve())
++    source_data = {
++        "qwen": args.qwen_data,
++        "ground_truth": args.demo_data,
++        "sampled_ground_truth": args.sample_data,
++    }[args.source]
++    checkpoint_exists = args.checkpoint.is_file() or (
++        args.checkpoint.is_dir() and (args.checkpoint / ".metadata").is_file()
++    )
++    if not source_data.is_dir() or not checkpoint_exists or not args.dataset_stats.is_file() or not args.t5_embeddings.is_file():
++        parser.error("source data, checkpoint, dataset statistics, and T5 embeddings must exist")
++    args.output.mkdir(parents=True, exist_ok=True)
++    {"run": run, "finalize": finalize, "topup_finalize": topup_finalize}[args.mode](args)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/cosmos_policy/scripts/render_uncertainty_dashboard_videos.py b/cosmos_policy/scripts/render_uncertainty_dashboard_videos.py
+new file mode 100644
+index 0000000..71dadec
+--- /dev/null
++++ b/cosmos_policy/scripts/render_uncertainty_dashboard_videos.py
+@@ -0,0 +1,278 @@
++"""Render synchronized LIBERO environment, imagination, and uncertainty videos."""
++
++from __future__ import annotations
++
++import argparse
++import bisect
++import csv
++import os
++import time
++from collections import defaultdict
++from pathlib import Path
++
++import cv2
++import numpy as np
++
++
++METRICS = [
++    ("query_vfd", "VFD"),
++    ("query_decu", "DECU"),
++    ("action_l1", "Action L1"),
++    ("action_l2", "Action L2"),
++    ("action_mae", "Action MAE"),
++    ("action_rmse", "Action RMSE"),
++    ("action_cosine_distance", "Cosine distance"),
++    ("action_linf", "Action Linf"),
++    ("ensemble_terminal_variance", "Ensemble log-variance"),
++    ("continuous_l2", "Continuous L2"),
++    ("gripper_mae", "Gripper MAE"),
++    ("action_dim_0_mae", "Dim 0 MAE"),
++    ("action_dim_1_mae", "Dim 1 MAE"),
++    ("action_dim_2_mae", "Dim 2 MAE"),
++    ("action_dim_3_mae", "Dim 3 MAE"),
++    ("action_dim_4_mae", "Dim 4 MAE"),
++    ("action_dim_5_mae", "Dim 5 MAE"),
++    ("action_dim_6_mae", "Dim 6 MAE"),
++]
++
++WIDTH = 1280
++HEIGHT = 720
++VIEW_WIDTH = 1040
++VIEW_HEIGHT = 300
++CHART_HEIGHT = HEIGHT - VIEW_HEIGHT
++QUERY_FRAME_OFFSET = 10
++SOURCE_STABLE_SECONDS = 5
++
++BACKGROUND = (24, 20, 17)
++PANEL = (38, 32, 28)
++GRID = (73, 65, 59)
++FOREGROUND = (235, 239, 245)
++MUTED = (166, 174, 186)
++SERIES = (219, 178, 56)
++PLAYHEAD = (61, 146, 255)
++SUCCESS = (113, 190, 52)
++FAILURE = (71, 71, 239)
++
++
++def frame_to_control_step(frame_index: int) -> int:
++    return max(0, int(frame_index) - QUERY_FRAME_OFFSET)
++
++
++def active_query_index(query_steps: list[int], frame_index: int) -> int | None:
++    if frame_index < QUERY_FRAME_OFFSET:
++        return None
++    return max(0, bisect.bisect_right(query_steps, frame_to_control_step(frame_index)) - 1)
++
++
++def method_label(row: dict) -> str:
++    return "DEEP ENSEMBLE" if row.get("method") == "two_path_deep_ensemble_vfd_ot" else "MC DROPOUT"
++
++
++def future_views(frame: np.ndarray, width: int = VIEW_WIDTH, height: int = VIEW_HEIGHT) -> np.ndarray:
++    """Keep the four image panels and remove the obsolete fifth metric panel."""
++    crop_width = max(1, round(frame.shape[1] * 4 / 5))
++    return cv2.resize(frame[:, :crop_width], (width, height), interpolation=cv2.INTER_AREA)
++
++
++def video_frame_count(path: Path) -> int:
++    capture = cv2.VideoCapture(str(path))
++    count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) if capture.isOpened() else 0
++    capture.release()
++    return count
++
++
++def dashboard_video_is_valid(path: Path, expected_frames: int) -> bool:
++    capture = cv2.VideoCapture(str(path))
++    valid = (
++        capture.isOpened()
++        and int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) == WIDTH
++        and int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) == HEIGHT
++        and int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) == expected_frames
++        and expected_frames > 0
++    )
++    capture.release()
++    return valid
++
++
++def _chart_base(rows: list[dict]) -> tuple[np.ndarray, list[dict]]:
++    canvas = np.full((CHART_HEIGHT, WIDTH, 3), BACKGROUND, dtype=np.uint8)
++    steps = np.array([int(row["control_step"]) for row in rows], dtype=np.float32)
++    max_step = max(float(steps[-1]), 1.0)
++    layouts = []
++    columns, row_count = 6, 3
++    tile_width, tile_height = WIDTH // columns, CHART_HEIGHT // row_count
++
++    for index, (key, label) in enumerate(METRICS):
++        column, chart_row = index % columns, index // columns
++        x0, y0 = column * tile_width, chart_row * tile_height
++        x1 = WIDTH if column == columns - 1 else x0 + tile_width
++        y1 = CHART_HEIGHT if chart_row == row_count - 1 else y0 + tile_height
++        left, right = x0 + 48, x1 - 9
++        top, bottom = y0 + 27, y1 - 18
++        values = np.array([float(row[key]) for row in rows], dtype=np.float32)
++        low, high = float(values.min()), float(values.max())
++        padding = max((high - low) * 0.08, max(abs(low), abs(high), 1.0) * 1e-6)
++        low, high = low - padding, high + padding
++
++        cv2.rectangle(canvas, (left, top), (right, bottom), GRID, 1)
++        cv2.line(canvas, (left, (top + bottom) // 2), (right, (top + bottom) // 2), GRID, 1)
++        cv2.putText(canvas, label, (x0 + 6, y0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.42, FOREGROUND, 1, cv2.LINE_AA)
++        cv2.putText(canvas, f"{high:.2g}", (x0 + 4, top + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.30, MUTED, 1, cv2.LINE_AA)
++        cv2.putText(canvas, f"{low:.2g}", (x0 + 4, bottom), cv2.FONT_HERSHEY_SIMPLEX, 0.30, MUTED, 1, cv2.LINE_AA)
++
++        x_points = left + np.rint(steps / max_step * (right - left)).astype(np.int32)
++        y_points = bottom - np.rint((values - low) / (high - low) * (bottom - top)).astype(np.int32)
++        points = np.column_stack([x_points, y_points]).reshape(-1, 1, 2)
++        if len(points) > 1:
++            cv2.polylines(canvas, [points], False, SERIES, 2, cv2.LINE_AA)
++        else:
++            cv2.circle(canvas, tuple(points[0, 0]), 2, SERIES, -1, cv2.LINE_AA)
++        layouts.append({
++            "left": left, "right": right, "top": top, "bottom": bottom,
++            "x": x_points, "y": y_points, "values": values, "max_step": max_step,
++            "value_origin": (x1 - 78, y0 + 18),
++        })
++    return canvas, layouts
++
++
++def _draw_info(frame: np.ndarray, row: dict, control_step: int | None, frame_index: int, fps: float) -> None:
++    x = VIEW_WIDTH + 15
++    success = row["success"].lower() == "true"
++    lines = [
++        (f"TASK {row['task_id']}", FOREGROUND, 0.65),
++        (f"EPISODE {int(row['episode_index']) + 1:02d}", FOREGROUND, 0.65),
++        ("SUCCESS" if success else "FAILURE", SUCCESS if success else FAILURE, 0.72),
++        ("control step  warmup" if control_step is None else f"control step  {control_step:03d}", FOREGROUND, 0.48),
++        (f"video time   {frame_index / fps:05.2f}s", FOREGROUND, 0.48),
++        ("normalized actions", MUTED, 0.42),
++        ("shared initial noise", MUTED, 0.42),
++        (method_label(row), MUTED, 0.42),
++    ]
++    y = 33
++    for text, color, scale in lines:
++        cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
++        y += 32 if scale >= 0.6 else 27
++
++
++def render_episode(source_path: Path, output_path: Path, rows: list[dict]) -> None:
++    """Render one dashboard MP4 from a completed episode and its query rows."""
++    capture = cv2.VideoCapture(str(source_path))
++    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
++    expected_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    temporary_path = output_path.with_name(output_path.stem + ".partial.mp4")
++    temporary_path.unlink(missing_ok=True)
++    writer = cv2.VideoWriter(str(temporary_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (WIDTH, HEIGHT))
++    if not capture.isOpened() or not writer.isOpened():
++        capture.release()
++        writer.release()
++        temporary_path.unlink(missing_ok=True)
++        raise RuntimeError(f"Could not open video input/output: {source_path} -> {output_path}")
++
++    chart_base, layouts = _chart_base(rows)
++    query_steps = [int(row["control_step"]) for row in rows]
++    frame_index = 0
++    while True:
++        ok, source_frame = capture.read()
++        if not ok:
++            break
++        query_index = active_query_index(query_steps, frame_index)
++        control_step = None if query_index is None else frame_to_control_step(frame_index)
++        dashboard = np.full((HEIGHT, WIDTH, 3), BACKGROUND, dtype=np.uint8)
++
++        dashboard[:VIEW_HEIGHT, :VIEW_WIDTH] = future_views(source_frame)
++        _draw_info(dashboard, rows[0] if query_index is None else rows[query_index], control_step, frame_index, fps)
++
++        charts = chart_base.copy()
++        if query_index is not None and control_step is not None:
++            for layout in layouts:
++                x = round(layout["left"] + min(control_step, layout["max_step"]) / layout["max_step"] * (layout["right"] - layout["left"]))
++                cv2.line(charts, (x, layout["top"]), (x, layout["bottom"]), PLAYHEAD, 1, cv2.LINE_AA)
++                cv2.circle(charts, (int(layout["x"][query_index]), int(layout["y"][query_index])), 3, PLAYHEAD, -1, cv2.LINE_AA)
++                cv2.putText(
++                    charts, f"{layout['values'][query_index]:.3g}", layout["value_origin"],
++                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, PLAYHEAD, 1, cv2.LINE_AA,
++                )
++        dashboard[VIEW_HEIGHT:] = charts
++        writer.write(dashboard)
++        frame_index += 1
++
++    capture.release()
++    writer.release()
++    if frame_index != expected_frames or not dashboard_video_is_valid(temporary_path, expected_frames):
++        temporary_path.unlink(missing_ok=True)
++        raise RuntimeError(f"Incomplete dashboard render: {source_path} ({frame_index}/{expected_frames} frames)")
++    os.replace(temporary_path, output_path)
++
++
++def _load_task_rows(csv_path: Path) -> dict[int, list[dict]]:
++    episodes = defaultdict(list)
++    with csv_path.open(newline="") as input_file:
++        for row in csv.DictReader(input_file):
++            episodes[int(row["episode_index"])].append(row)
++    for episode_index, rows in episodes.items():
++        rows.sort(key=lambda row: int(row["control_step"]))
++        steps = [int(row["control_step"]) for row in rows]
++        if len(steps) != len(set(steps)):
++            raise ValueError(f"Duplicate control steps in episode {episode_index}: {steps}")
++    return dict(episodes)
++
++
++def render_task(
++    repo: Path,
++    task_id: int,
++    overwrite: bool = False,
++    run_template: str = "step1000-dropout-vfd-action-metrics-csv-n50-task{task_id}",
++    output_root: str = "uncertainty-dashboard-step1000",
++) -> tuple[int, int, int]:
++    run_name = run_template.format(task_id=task_id)
++    csv_path = repo / "cosmos_policy/experiments/robot/libero/logs" / run_name / "vfd_metrics.csv"
++    rollout_dir = repo / "rollouts" / run_name
++    output_dir = repo / "rollouts" / output_root / f"task{task_id}"
++    if not csv_path.exists():
++        print(f"task {task_id}: deferred missing CSV {csv_path}", flush=True)
++        return 0, 0, 1
++    rendered = skipped = deferred = 0
++    for episode_index, rows in sorted(_load_task_rows(csv_path).items()):
++        episode_number = episode_index + 1
++        sources = sorted(rollout_dir.glob(f"*--with_future_img--episode={episode_number}--*.mp4"))
++        if not sources:
++            deferred += 1
++            print(f"task {task_id} episode {episode_number}: deferred missing source", flush=True)
++            continue
++        if len(sources) > 1:
++            print(f"task {task_id} episode {episode_number}: using newest of {len(sources)} sources", flush=True)
++        source = max(sources, key=lambda path: path.stat().st_mtime)
++        success = rows[0]["success"]
++        output = output_dir / f"task={task_id}--episode={episode_number:02d}--success={success}--dashboard.mp4"
++        if time.time() - source.stat().st_mtime < SOURCE_STABLE_SECONDS:
++            deferred += 1
++            print(f"task {task_id} episode {episode_number}: deferred source still changing", flush=True)
++            continue
++        expected_frames = video_frame_count(source)
++        if not overwrite and dashboard_video_is_valid(output, expected_frames):
++            skipped += 1
++            continue
++        render_episode(source, output, rows)
++        rendered += 1
++        print(output, flush=True)
++    return rendered, skipped, deferred
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
++    parser.add_argument("--tasks", default="0,1,2")
++    parser.add_argument("--overwrite", action="store_true")
++    parser.add_argument("--run-template", default="step1000-dropout-vfd-action-metrics-csv-n50-task{task_id}")
++    parser.add_argument("--output-root", default="uncertainty-dashboard-step1000")
++    args = parser.parse_args()
++    for task_id in (int(value) for value in args.tasks.split(",")):
++        rendered, skipped, deferred = render_task(
++            args.repo.resolve(), task_id, args.overwrite, args.run_template, args.output_root
++        )
++        print(f"task {task_id}: rendered={rendered} skipped={skipped} deferred={deferred}", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/cosmos_policy/scripts/render_world_model_agentview.py b/cosmos_policy/scripts/render_world_model_agentview.py
+new file mode 100644
+index 0000000..a50019e
+--- /dev/null
++++ b/cosmos_policy/scripts/render_world_model_agentview.py
+@@ -0,0 +1,177 @@
++"""Render agent-view MP4s for completed world-model simulator replays."""
++
++from __future__ import annotations
++
++import argparse
++import json
++import os
++from pathlib import Path
++
++import cv2
++import h5py
++import imageio.v2 as imageio
++import numpy as np
++
++from cosmos_policy.datasets.dataset_utils import decode_jpeg_bytes_dataset
++from cosmos_policy.experiments.robot.libero.libero_utils import redirect_robosuite_log
++
++
++def load_actions(path: str | Path) -> np.ndarray:
++    with h5py.File(path, "r") as candidate:
++        actions = candidate["data/demo_0/actions"][()]
++    return actions.reshape(-1, actions.shape[-1]) if actions.ndim == 3 else actions
++
++
++def chunk_index(frame_index: int, chunk_count: int, actions_per_query: int = 16) -> int:
++    return min(frame_index // actions_per_query, chunk_count - 1)
++
++
++def load_imaginations(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
++    with h5py.File(path, "r") as candidate:
++        demo = candidate["data/demo_0"]
++        obs = demo["obs"]
++        if "policy_future_agentview_rgb" in obs:
++            images = obs["policy_future_agentview_rgb"][()]
++        else:
++            images = decode_jpeg_bytes_dataset(obs["policy_future_agentview_rgb_jpeg"])
++        values = demo["value_predictions"][()]
++    return images, values
++
++
++def render_contrasts(artifact_root: Path, task_id: int) -> None:
++    results_path = artifact_root / "simulator" / f"task_{task_id}" / "simulator_results.jsonl"
++    results = [json.loads(line) for line in results_path.read_text().splitlines()]
++    output_dir = artifact_root / "visualizations" / "contrast" / f"task_{task_id}"
++    output_dir.mkdir(parents=True, exist_ok=True)
++
++    for result in results:
++        demo = int(result["source_demo_index"])
++        outcome = "success" if result["simulator_success"] else "failure"
++        source = (
++            artifact_root
++            / "visualizations"
++            / "agentview"
++            / f"task_{task_id}"
++            / f"demo_{demo:03d}--{outcome}.mp4"
++        )
++        output = output_dir / f"demo_{demo:03d}--{outcome}--contrast.mp4"
++        if output.exists():
++            continue
++
++        imaginations, values = load_imaginations(result["trajectory_path"])
++        capture = cv2.VideoCapture(str(source))
++        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
++        fps = capture.get(cv2.CAP_PROP_FPS) or 30
++        if frame_count != int(result["actions_executed"]) + 1:
++            capture.release()
++            raise RuntimeError(f"Unexpected simulator video length: {source}")
++
++        temporary = output.with_name(f".{output.name}.partial.mp4")
++        temporary.unlink(missing_ok=True)
++        writer = imageio.get_writer(temporary, fps=fps, codec="libx264", quality=8)
++        frame_index = 0
++        try:
++            while True:
++                ok, simulator_bgr = capture.read()
++                if not ok:
++                    break
++                query = chunk_index(frame_index, len(imaginations))
++                simulator = cv2.cvtColor(simulator_bgr, cv2.COLOR_BGR2RGB)
++                imagination = cv2.resize(imaginations[query], (256, 256), interpolation=cv2.INTER_AREA)
++                banner = np.full((64, 512, 3), 24, dtype=np.uint8)
++                cv2.putText(banner, "SIMULATOR AGENT VIEW", (18, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 240), 1, cv2.LINE_AA)
++                cv2.putText(banner, "WAM IMAGINATION", (274, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (240, 240, 240), 1, cv2.LINE_AA)
++                cv2.putText(banner, f"control t={frame_index:03d}  {outcome}", (18, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (175, 185, 195), 1, cv2.LINE_AA)
++                cv2.putText(
++                    banner,
++                    f"chunk {query:02d}  endpoint t={(query + 1) * 16:03d}  V={float(values[query]):.3f}",
++                    (274, 50),
++                    cv2.FONT_HERSHEY_SIMPLEX,
++                    0.40,
++                    (175, 185, 195),
++                    1,
++                    cv2.LINE_AA,
++                )
++                writer.append_data(np.vstack((banner, np.hstack((simulator, imagination)))))
++                frame_index += 1
++        finally:
++            capture.release()
++            writer.close()
++
++        if frame_index != frame_count:
++            temporary.unlink(missing_ok=True)
++            raise RuntimeError(f"Incomplete contrast render: {source}")
++        os.replace(temporary, output)
++        print(output, flush=True)
++
++
++def render_task(artifact_root: Path, task_id: int, fps: int = 30, resolution: int = 256) -> None:
++    results_path = artifact_root / "simulator" / f"task_{task_id}" / "simulator_results.jsonl"
++    results = [json.loads(line) for line in results_path.read_text().splitlines()]
++    output_dir = artifact_root / "visualizations" / "agentview" / f"task_{task_id}"
++    output_dir.mkdir(parents=True, exist_ok=True)
++
++    with redirect_robosuite_log():
++        from libero.libero import benchmark
++
++        from cosmos_policy.experiments.robot.libero.libero_utils import get_libero_env
++
++        suite = benchmark.get_benchmark_dict()["libero_goal"]()
++        task = suite.get_task(task_id)
++        initial_states = suite.get_task_init_states(task_id)
++        env, _ = get_libero_env(task, "cosmos", resolution=resolution)
++
++    try:
++        for result in results:
++            demo = int(result["source_demo_index"])
++            outcome = "success" if result["simulator_success"] else "failure"
++            output = output_dir / f"demo_{demo:03d}--{outcome}.mp4"
++            if output.exists():
++                continue
++
++            actions = load_actions(result["trajectory_path"])
++            expected_steps = int(result["actions_executed"])
++            env.reset()
++            observation = env.set_init_state(initial_states[demo])
++            temporary = output.with_name(f".{output.name}.partial.mp4")
++            temporary.unlink(missing_ok=True)
++            writer = imageio.get_writer(temporary, fps=fps, codec="libx264", quality=8)
++            simulator_success = False
++            steps_executed = 0
++            try:
++                writer.append_data(np.flipud(observation["agentview_image"]))
++                for action in actions[:expected_steps]:
++                    observation, _, done, _ = env.step(action.tolist())
++                    steps_executed += 1
++                    writer.append_data(np.flipud(observation["agentview_image"]))
++                    simulator_success = bool(done or env.check_success())
++                    if simulator_success:
++                        break
++            finally:
++                writer.close()
++
++            if simulator_success != bool(result["simulator_success"]) or steps_executed != expected_steps:
++                temporary.unlink(missing_ok=True)
++                raise RuntimeError(f"Replay outcome changed for task {task_id}, demo {demo}")
++            os.replace(temporary, output)
++            print(output, flush=True)
++    finally:
++        env.close()
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--artifact-root", required=True, type=Path)
++    parser.add_argument("--task-id", required=True, choices=range(6), type=int)
++    parser.add_argument("--fps", default=30, type=int)
++    parser.add_argument("--resolution", default=256, type=int)
++    parser.add_argument("--contrast", action="store_true")
++    return parser.parse_args()
++
++
++if __name__ == "__main__":
++    args = parse_args()
++    if args.contrast:
++        render_contrasts(args.artifact_root.resolve(), args.task_id)
++    else:
++        render_task(args.artifact_root.resolve(), args.task_id, args.fps, args.resolution)
+diff --git a/cosmos_policy/scripts/sample_libero_teacher_frames.py b/cosmos_policy/scripts/sample_libero_teacher_frames.py
+new file mode 100644
+index 0000000..aa08ea4
+--- /dev/null
++++ b/cosmos_policy/scripts/sample_libero_teacher_frames.py
+@@ -0,0 +1,116 @@
++#!/usr/bin/env python3
++"""Materialize progress-weighted LIBERO frames for teacher rollout generation."""
++
++import argparse
++import json
++import random
++from pathlib import Path
++
++import h5py
++
++from cosmos_policy.scripts.generate_qwen_wam_rollouts import TASK_SETS, load_ground_truth_frame, save_rgb
++
++
++REPO = Path(__file__).resolve().parents[2]
++WORKSPACE = REPO.parent
++
++
++def task_candidates(demo_data: Path, task_description: str) -> list[dict]:
++    path = demo_data / f"{task_description.replace(' ', '_')}_demo.hdf5"
++    rows = []
++    with h5py.File(path, "r") as source:
++        for demo_key, demo in source["data"].items():
++            timesteps = len(demo["robot_states"])
++            for timestep in range(timesteps):
++                progress = timestep / max(timesteps - 1, 1)
++                if progress < 0.9:
++                    rows.append(
++                        {
++                            "hdf5": path,
++                            "demo_key": demo_key,
++                            "timestep": timestep,
++                            "progress": progress,
++                        }
++                    )
++    return rows
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument(
++        "--demo-data",
++        type=Path,
++        default=REPO / "LIBERO-Cosmos-Policy/success_only/libero_goal_regen",
++    )
++    parser.add_argument(
++        "--output",
++        type=Path,
++        default=WORKSPACE / "data/libero_teacher_seed_frames_weighted_v1",
++    )
++    parser.add_argument("--samples-per-task", type=int, default=10)
++    parser.add_argument("--focus-samples", type=int, default=7)
++    parser.add_argument("--seed", type=int, default=195)
++    parser.add_argument("--task-set", choices=TASK_SETS, default="teacher_eval")
++    args = parser.parse_args()
++    tasks = TASK_SETS[args.task_set]
++    args.demo_data = args.demo_data.resolve()
++    args.output = args.output.resolve()
++    if not 0 <= args.focus_samples <= args.samples_per_task:
++        parser.error("--focus-samples must be between zero and --samples-per-task")
++    if (args.output / "manifest.jsonl").exists():
++        parser.error(f"manifest already exists: {args.output / 'manifest.jsonl'}")
++
++    records = []
++    for task_id, task_description in tasks.items():
++        candidates = task_candidates(args.demo_data, task_description)
++        focus = [row for row in candidates if 0.25 <= row["progress"] <= 0.60]
++        context = [row for row in candidates if not 0.25 <= row["progress"] <= 0.60]
++        rng = random.Random(args.seed + task_id)
++        selected = rng.sample(focus, args.focus_samples)
++        selected += rng.sample(context, args.samples_per_task - args.focus_samples)
++        rng.shuffle(selected)
++
++        for sample_index, row in enumerate(selected):
++            primary, wrist, _ = load_ground_truth_frame(row)
++            sample_id = f"task_{task_id}_sample_{sample_index:02d}"
++            primary_path = Path(f"task_{task_id}/{sample_id}_primary.jpg")
++            wrist_path = Path(f"task_{task_id}/{sample_id}_wrist.jpg")
++            save_rgb(primary, args.output / primary_path)
++            save_rgb(wrist, args.output / wrist_path)
++            records.append(
++                {
++                    "sample_id": sample_id,
++                    "task_id": task_id,
++                    "task_description": task_description,
++                    "source_hdf5": str(row["hdf5"]),
++                    "source_demo": row["demo_key"],
++                    "source_timestep": row["timestep"],
++                    "progress": row["progress"],
++                    "sampling_band": "pick_place_25_60" if 0.25 <= row["progress"] <= 0.60 else "context_0_90",
++                    "primary_image": str(primary_path),
++                    "wrist_image": str(wrist_path),
++                }
++            )
++
++    args.output.mkdir(parents=True, exist_ok=True)
++    with (args.output / "manifest.jsonl").open("w") as destination:
++        for record in records:
++            destination.write(json.dumps(record) + "\n")
++    summary = {
++        "schema": "libero-teacher-seed-frames-v1",
++        "tasks": len(tasks),
++        "task_set": args.task_set,
++        "samples_per_task": args.samples_per_task,
++        "samples": len(records),
++        "excluded_progress": "[0.90, 1.00]",
++        "focus_progress": "[0.25, 0.60]",
++        "focus_samples_per_task": args.focus_samples,
++        "context_samples_per_task": args.samples_per_task - args.focus_samples,
++        "seed": args.seed,
++    }
++    (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
++    print(json.dumps(summary, indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/cosmos_policy/scripts/score_wam_observation_dino.py b/cosmos_policy/scripts/score_wam_observation_dino.py
+new file mode 100644
+index 0000000..0e63f92
+--- /dev/null
++++ b/cosmos_policy/scripts/score_wam_observation_dino.py
+@@ -0,0 +1,214 @@
++#!/usr/bin/env python3
++"""Compare WAM feedback images with same-action LIBERO simulator images using DINOv2."""
++
++from __future__ import annotations
++
++import argparse
++import csv
++import json
++from pathlib import Path
++
++import h5py
++import matplotlib
++import numpy as np
++import torch
++from PIL import Image, ImageDraw, ImageFont
++
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt  # noqa: E402
++
++
++def cosine_rows(left: torch.Tensor, right: torch.Tensor) -> np.ndarray:
++    left = torch.nn.functional.normalize(left.float(), dim=1)
++    right = torch.nn.functional.normalize(right.float(), dim=1)
++    return (left * right).sum(dim=1).cpu().numpy()
++
++
++def load_wam_frames(rollout_dir: Path, metadata: dict, key: str) -> np.ndarray:
++    return np.stack([
++        np.asarray(
++            Image.open(rollout_dir / Path(frame[key]).name)
++            .convert("RGB")
++            .resize((256, 256), Image.Resampling.BICUBIC)
++        )
++        for frame in metadata["frames"]
++    ])
++
++
++def replay_simulator(metadata: dict, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray, int | None]:
++    from libero.libero import benchmark
++
++    from cosmos_policy.experiments.robot.libero.libero_utils import get_libero_env
++    from cosmos_policy.utils.utils import set_seed_everywhere
++
++    suite = benchmark.get_benchmark_dict()["libero_goal"]()
++    task_id = int(metadata["task_id"])
++    demo_index = int(metadata["source_demo"].split("_", 1)[1])
++    with h5py.File(metadata["source_hdf5"], "r") as source:
++        initial_state = source[f"data/demo_{demo_index}/states"][int(metadata["source_timestep"])]
++    env, _ = get_libero_env(suite.get_task(task_id), "cosmos_policy", resolution=256)
++    env.reset()
++    observation = env.set_init_state(initial_state)
++    for _ in range(10):
++        set_seed_everywhere(0)
++        observation, _, _, _ = env.step([0, 0, 0, 0, 0, 0, -1])
++    primary = [np.asarray(observation["agentview_image"], dtype=np.uint8)]
++    wrist = [np.asarray(observation["robot0_eye_in_hand_image"], dtype=np.uint8)]
++    first_success = None
++    try:
++        for action_index, action in enumerate(actions.reshape(-1, actions.shape[-1])):
++            observation, _, done, _ = env.step(action.tolist())
++            if done or env.check_success():
++                first_success = first_success if first_success is not None else action_index + 1
++            if (action_index + 1) % int(metadata["actions_per_chunk"]) == 0:
++                primary.append(np.asarray(observation["agentview_image"], dtype=np.uint8))
++                wrist.append(np.asarray(observation["robot0_eye_in_hand_image"], dtype=np.uint8))
++    finally:
++        env.close()
++    return np.stack(primary), np.stack(wrist), first_success
++
++
++def align_vertical(wam: np.ndarray, simulator: np.ndarray) -> tuple[np.ndarray, bool, float]:
++    raw = float(np.abs(wam[0].astype(float) - simulator[0].astype(float)).mean())
++    flipped_frames = np.flip(simulator, axis=1)
++    flipped = float(np.abs(wam[0].astype(float) - flipped_frames[0].astype(float)).mean())
++    return (flipped_frames, True, flipped) if flipped < raw else (simulator, False, raw)
++
++
++@torch.inference_mode()
++def embed(images: np.ndarray, model_id: str, device: str, batch_size: int) -> torch.Tensor:
++    from transformers import AutoImageProcessor, AutoModel
++
++    processor = AutoImageProcessor.from_pretrained(model_id)
++    model = AutoModel.from_pretrained(model_id).eval().to(device)
++    batches = []
++    for start in range(0, len(images), batch_size):
++        inputs = processor(
++            images=[Image.fromarray(frame) for frame in images[start : start + batch_size]],
++            return_tensors="pt",
++        )
++        output = model(**{key: value.to(device) for key, value in inputs.items()})
++        batches.append(output.last_hidden_state[:, 0].cpu())
++    return torch.cat(batches)
++
++
++def plot_scores(rows: list[dict], output: Path) -> None:
++    updates = [row["feedback_update"] for row in rows]
++    figure, axis = plt.subplots(figsize=(8, 4.8))
++    axis.plot(updates, [row["observation_cosine"] for row in rows], "o-", color="black", linewidth=2.5, label="joint observation")
++    axis.plot(updates, [row["agentview_cosine"] for row in rows], "o-", label="agent view")
++    axis.plot(updates, [row["wrist_cosine"] for row in rows], "o-", label="wrist view")
++    axis.axvspan(13.5, max(updates) + 0.2, color="#d95f02", alpha=0.09, label="late feedback")
++    axis.set(title="WAM vs same-action simulator observations", xlabel="Feedback update (16 actions/update)", ylabel="DINOv2 CLS cosine similarity", xlim=(0, max(updates)), ylim=(0, 1.01))
++    axis.grid(alpha=0.2)
++    axis.legend(loc="lower left")
++    figure.tight_layout()
++    figure.savefig(output, dpi=180)
++    plt.close(figure)
++
++
++def contact_sheet(wam: np.ndarray, simulator: np.ndarray, scores: list[float], output: Path) -> None:
++    updates = [0, 1, 2, 3, 4, 14, len(wam) - 1]
++    cell, label, top = 190, 150, 72
++    canvas = Image.new("RGB", (label + cell * len(updates), top + 2 * cell), "#111820")
++    draw = ImageDraw.Draw(canvas)
++    font = ImageFont.truetype("DejaVuSans.ttf", 16)
++    draw.text((18, 15), "WAM feedback vs simulator under the same predicted actions", font=ImageFont.truetype("DejaVuSans-Bold.ttf", 20), fill="white")
++    draw.text((18, 45), "DINOv2 CLS cosine shown per agent-view pair", font=font, fill="#b6c1ce")
++    draw.text((18, top + 82), "WAM", font=font, fill="white")
++    draw.text((18, top + cell + 82), "Simulator", font=font, fill="white")
++    for column, update in enumerate(updates):
++        x = label + column * cell
++        draw.text((x + 8, top - 24), f"u{update}  {scores[update]:.3f}", font=font, fill="#ff9c72" if update >= 14 else "white")
++        canvas.paste(Image.fromarray(wam[update]).resize((cell, cell)), (x, top))
++        canvas.paste(Image.fromarray(simulator[update]).resize((cell, cell)), (x, top + cell))
++    canvas.save(output)
++
++
++def run(rollout_dir: Path, output_dir: Path, model_id: str, device: str, batch_size: int) -> Path:
++    metadata = json.loads((rollout_dir / "metadata.json").read_text())
++    actions = np.load(rollout_dir / "actions.npy")
++    wam_primary = load_wam_frames(rollout_dir, metadata, "primary_image")
++    wam_wrist = load_wam_frames(rollout_dir, metadata, "wrist_image")
++    sim_primary, sim_wrist, first_success = replay_simulator(metadata, actions)
++    if len(sim_primary) != len(wam_primary):
++        raise ValueError(f"frame count mismatch: WAM={len(wam_primary)}, simulator={len(sim_primary)}")
++    sim_primary, primary_flipped, primary_initial_mae = align_vertical(wam_primary, sim_primary)
++    sim_wrist, wrist_flipped, wrist_initial_mae = align_vertical(wam_wrist, sim_wrist)
++
++    all_images = np.concatenate((wam_primary, sim_primary, wam_wrist, sim_wrist))
++    embeddings = embed(all_images, model_id, device, batch_size)
++    count = len(wam_primary)
++    wam_primary_e, sim_primary_e, wam_wrist_e, sim_wrist_e = embeddings.split(count)
++    agent_scores = cosine_rows(wam_primary_e, sim_primary_e)
++    wrist_scores = cosine_rows(wam_wrist_e, sim_wrist_e)
++    joint_scores = cosine_rows(
++        torch.cat((torch.nn.functional.normalize(wam_primary_e, dim=1), torch.nn.functional.normalize(wam_wrist_e, dim=1)), dim=1),
++        torch.cat((torch.nn.functional.normalize(sim_primary_e, dim=1), torch.nn.functional.normalize(sim_wrist_e, dim=1)), dim=1),
++    )
++    values = np.concatenate(([np.nan], np.load(rollout_dir / "values.npy")))
++    rows = [
++        {
++            "feedback_update": update,
++            "actions_executed": update * int(metadata["actions_per_chunk"]),
++            "observation_cosine": float(joint_scores[update]),
++            "agentview_cosine": float(agent_scores[update]),
++            "wrist_cosine": float(wrist_scores[update]),
++            "wam_value": None if update == 0 else float(values[update]),
++        }
++        for update in range(count)
++    ]
++
++    output_dir.mkdir(parents=True, exist_ok=True)
++    with (output_dir / "dino_cosine_similarity.csv").open("w", newline="") as destination:
++        writer = csv.DictWriter(destination, fieldnames=rows[0])
++        writer.writeheader()
++        writer.writerows(rows)
++    np.savez_compressed(output_dir / "simulator_observations.npz", agentview=sim_primary, wrist=sim_wrist)
++    plot_scores(rows, output_dir / "dino_cosine_similarity.png")
++    contact_sheet(wam_primary, sim_primary, agent_scores.tolist(), output_dir / "agentview_dino_comparison.png")
++
++    summary = {
++        "rollout_id": metadata["rollout_id"],
++        "comparison": "WAM frame k vs LIBERO simulator frame after executing the same k action chunks",
++        "model": model_id,
++        "embedding": "final-layer CLS token",
++        "image_preprocessing": "WAM 224px predictions resized to simulator 256px, then the standard DINOv2 processor",
++        "joint_observation": "cosine of concatenated L2-normalized agent-view and wrist embeddings (equal view weighting)",
++        "simulator_initial_state": {"suite": "libero_goal", "task_id": metadata["task_id"], "source_demo": metadata["source_demo"]},
++        "simulator_state_source": f"{metadata['source_hdf5']}::{metadata['source_demo']}/states[{metadata['source_timestep']}]",
++        "simulator_settle_steps": 10,
++        "simulator_first_success_after_actions": first_success,
++        "alignment": {
++            "agentview_vertical_flip": primary_flipped,
++            "wrist_vertical_flip": wrist_flipped,
++            "agentview_initial_pixel_mae": primary_initial_mae,
++            "wrist_initial_pixel_mae": wrist_initial_mae,
++        },
++        "scores": rows,
++        "early_updates_1_to_4_mean": float(joint_scores[1:5].mean()),
++        "update_14": float(joint_scores[14]),
++        "final_update": float(joint_scores[-1]),
++        "minimum": {"update": int(joint_scores.argmin()), "cosine": float(joint_scores.min())},
++    }
++    result = output_dir / "summary.json"
++    result.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
++    return result
++
++
++def parse_args() -> argparse.Namespace:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--rollout-dir", required=True, type=Path)
++    parser.add_argument("--output-dir", required=True, type=Path)
++    parser.add_argument("--model", default="facebook/dinov2-small")
++    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
++    parser.add_argument("--batch-size", default=16, type=int)
++    parser.add_argument("--self-test", action="store_true")
++    return parser.parse_args()
++
++
++if __name__ == "__main__":
++    args = parse_args()
++    if args.self_test:
++        assert np.allclose(cosine_rows(torch.eye(2), torch.eye(2)), 1)
++    print(run(args.rollout_dir.resolve(), args.output_dir.resolve(), args.model, args.device, args.batch_size))
