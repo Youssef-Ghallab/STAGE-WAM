@@ -1,7 +1,10 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>STAGE-WAM: Method Overview</title>
-<style>body{margin:0;background:#fff;font-family:Lato,"Helvetica Neue",Arial,sans-serif;color:#27343A} figure{max-width:1000px;margin:32px auto;padding:0 16px} figcaption{font-size:15px;color:#5B686F;margin-top:10px;line-height:1.55;text-align:justify} .lab{font-weight:700;color:#27343A}</style>
+<style>body{margin:0;background:#fff;font-family:Lato,"Helvetica Neue",Arial,sans-serif;color:#27343A} figure{max-width:1000px;margin:32px auto;padding:0 16px} figcaption{font-size:15px;color:#5B686F;margin-top:10px;line-height:1.55;text-align:justify} .lab{font-weight:700;color:#27343A}  ul.cap-panels{list-style:none;margin:8px 0 0;padding:8px 0 0 0;border-top:1px solid var(--rule)}
+  ul.cap-panels li{margin:3px 0;padding-left:0}
+  ul.cap-panels li b{color:var(--ink)}
+</style>
 <style>
   svg.story-anim{display:block;width:100%;height:auto}
   svg.story-anim .st{opacity:0;transition:opacity .6s ease}
@@ -446,7 +449,7 @@
   <button class="dot" data-scene="3">4 · Resampling</button></div>
   <button class="replay" type="button">↻ Replay</button></div>
 <div class="story-cap" aria-live="polite"></div>
-<figcaption><span class="lab">Figure 6.</span> Overview of STAGE-WAM, presented step by step. (a) Continual learning with generative replay. (b) Hierarchical replay generation by the frozen teacher. (c) Student training on current-task demonstrations and replay, first with uniform replay and then with disagreement-guided resampling. Use the buttons to revisit any step.</figcaption>
+<figcaption><span class="lab">STAGE-WAM Overview.</span> The frozen teacher replays every stage of every previous task from text alone, and the student learns from this replay together with the new task's demonstrations. Use the buttons to revisit any step.<ul class="cap-panels"><li><b>(a) Continual Learning using Generative Replay.</b> At each step, the teacher generates replay <span class="m">𝒟<span class="ss"><sup class="rm">rep</sup><sub><span class="rm">&lt;</span>n</sub></span></span> for previous tasks, which is combined with the new task's demonstrations <span class="m">𝒟<sub>n</sub></span> to train the next model.</li><li><b>(b) Hierarchical Generative Replay.</b> The teacher splits each previous task into stages, generates a stage anchor for each from text, and extends it with short <span class="m">K</span>-step rollouts.</li><li><b>(c) Student Training.</b> The student learns from both sources with the policy, world, and anchor losses; disagreement-guided resampling draws more replay where teacher and student disagree.</li></ul></figcaption>
 </figure><script>
 (function(){
   var svg=document.querySelector('svg.story-anim'); if(!svg) return;

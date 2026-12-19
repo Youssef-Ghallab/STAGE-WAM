@@ -42,7 +42,7 @@
         var s=+g.dataset.step; t+= s<10 ? 420 : (s==10 ? 700 : 750);
         timers.push(setTimeout(function(){g.classList.add('on')},t));
       });
-      t+=3200;
+      t+=8000;
       timers.push(setTimeout(function(){groups.forEach(function(g){g.classList.remove('on')})},t));
       timers.push(setTimeout(play,t+800));
     }
