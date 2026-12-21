@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/academicons@1.9.4/css/academicons.min.css">
+<link rel="icon" type="image/svg+xml" href="static/images/icon.svg">
 <title>STAGE-WAM: Hierarchical Generative Replay for Continual Robot Learning with World Action Models</title>
 <meta name="description" content="STAGE-WAM replays previously learned robot tasks by generating stage anchors from text and rolling out briefly from each anchor, preventing the error accumulation of full-episode generative replay.">
 <meta property="og:title" content="STAGE-WAM: Hierarchical Generative Replay for Continual Robot Learning with World Action Models">
@@ -61,10 +63,11 @@
   .authors sup{color:var(--copper);font-size:13px}
   .affils{color:var(--muted);font-size:17px;margin-top:14px}
   .venue{color:var(--soft);font-size:15px;margin-top:4px}
-  .buttons{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:22px}
-  .btn{display:inline-flex;align-items:center;gap:8px;background:#363F45;color:#fff;border-radius:999px;padding:9px 19px;font-weight:700;font-size:15px}
-  .btn:hover{background:var(--head);text-decoration:none}
-  .btn svg{width:17px;height:17px}
+  .buttons{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:24px}
+  .btn{display:inline-flex;align-items:center;gap:9px;background:#fff;color:var(--head);border:1.5px solid #E3CDB8;border-radius:10px;padding:8px 18px 8px 14px;font-weight:700;font-size:15px;letter-spacing:.2px;box-shadow:0 1px 2px rgba(47,79,90,.06),0 3px 10px rgba(168,112,90,.08);transition:background .18s ease,border-color .18s ease,box-shadow .18s ease,transform .18s ease}
+  .btn svg{width:17px;height:17px;color:var(--copper)}
+  .btn .ai{font-size:18px;line-height:1;color:var(--copper);width:17px;text-align:center}
+  .btn:hover{background:var(--cream);border-color:var(--copper);text-decoration:none;transform:translateY(-1px);box-shadow:0 2px 4px rgba(47,79,90,.08),0 6px 16px rgba(168,112,90,.14)}
 
   /* figures */
   figure{margin:26px auto 30px}
@@ -111,6 +114,9 @@
   ul.cap-panels li{margin:3px 0;padding-left:0}
   ul.cap-panels li b{color:var(--ink)}
   .cap-task{display:block;margin-top:6px;color:var(--muted)}
+  .title-icon{height:1.6em;width:auto;vertical-align:-0.38em;margin-right:.3em}
+  .brand-icon{height:28px;width:auto;vertical-align:-8px;margin-right:8px}
+  .venue sup{color:var(--copper)}
   .callout{background:#EEF3F4;border:1px solid #D5E1E3;border-left:4px solid var(--teal);border-radius:8px;padding:14px 18px 4px;margin:14px 0 18px}
   .callout-h{font-weight:700;color:var(--head);font-size:16.5px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .callout p{margin:6px 0 10px;font-size:16px}
@@ -214,13 +220,13 @@
 <body>
 
 <nav class="top"><div class="wide">
-  <a class="brand" href="#">STAGE-WAM</a>
+  <a class="brand" href="#"><img src="static/images/icon.svg" alt="" class="brand-icon">STAGE-WAM</a>
   <div class="links"><a href="#abstract">Abstract</a><a href="#method">Method</a><a href="#results">Results</a><a href="#real-robot">Real Robot</a><a href="#citation">Citation</a></div>
 </div></nav>
 
 <header class="hero">
   <div class="wide">
-    <h1><span class="name">STAGE-WAM</span>: Hierarchical Generative Replay for Continual Robot Learning with World Action Models</h1>
+    <h1><img class="title-icon" src="static/images/icon.svg" alt=""><span class="name">STAGE-WAM</span>: Hierarchical Generative Replay for Continual Robot Learning with World Action Models</h1>
     <div class="authors">
       <span><a href="#">Youssef Ghallab</a><sup>†</sup></span>
       <span><a href="#">Asif Hanif</a><sup>†</sup></span>
@@ -231,10 +237,10 @@
       <span><a href="#">Ivan Laptev</a></span>
     </div>
     <div class="affils">Mohamed Bin Zayed University of Artificial Intelligence (MBZUAI)</div>
-    <div class="venue"><sup>†</sup>Equal contribution</div>
+    <div class="venue"><sup>†</sup>equal contribution</div>
     <div class="buttons">
-      <a class="btn" href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>Paper</a>
-      <a class="btn" href="#"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.9 1.3 1.9 1.3 1.1 1.9 2.9 1.3 3.6 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5z"/></svg>Code</a>
+      <a class="btn" href="https://arxiv.org/abs/2612.29539" target="_blank" rel="noopener"><i class="ai ai-arxiv" aria-hidden="true"></i>arXiv</a>
+      <a class="btn" href="https://github.com/Youssef-Ghallab/STAGE-WAM" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.9 1.3 1.9 1.3 1.1 1.9 2.9 1.3 3.6 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5z"/></svg>Code</a>
       <a class="btn" href="#"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.7l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.7l7 4a2 2 0 0 0 2 0l7-4a2 2 0 0 0 1-1.7z"/></svg>Models</a>
     </div>
   </div>
@@ -1008,7 +1014,9 @@
 <pre id="bib"><button class="copy" onclick="copyBib(this)">Copy</button>@article{ghallab2026stagewam,
   title   = {{STAGE-WAM}: Hierarchical Generative Replay for Continual Robot Learning with World Action Models},
   author  = {Ghallab, Youssef and Hanif, Asif and Shukla, Shreya and Ma, Liang and Liang, Xiaodan and Karray, Fakhri and Laptev, Ivan},
-  journal = {arXiv preprint arXiv:XXXX.XXXXX},
+  journal = {arXiv preprint arXiv:2612.29539},
+  eprint  = {2612.29539},
+  archivePrefix = {arXiv},
   year    = {2026}
 }</pre>
   </div>
@@ -1181,6 +1189,17 @@
       })},{threshold:0.3}).observe(svg);
     } else play();
   });
+})();
+</script>
+<script>
+// fallback: if the Academicons font cannot load (offline / blocked CDN), show a document icon instead of an empty space
+(function(){
+  function swap(){
+    var ok=false; try{ var i=document.querySelector('.btn .ai-arxiv'); if(!i) return; var c=getComputedStyle(i,'::before').content; ok=c&&c!=='none'&&c!=='normal'&&document.fonts.check('18px Academicons')&&[].some.call(document.fonts,function(f){return /academicons/i.test(f.family)&&f.status==='loaded'}); }catch(e){}
+    if(ok) return;
+    document.querySelectorAll('.btn .ai-arxiv').forEach(function(i){ var s=document.createElement('span'); s.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>'; i.replaceWith(s.firstChild); });
+  }
+  if(document.fonts&&document.fonts.ready){ document.fonts.ready.then(function(){ setTimeout(swap,1200); }); } else { setTimeout(swap,2000); }
 })();
 </script>
 </body>
