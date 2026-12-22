@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/academicons@1.9.4/css/academicons.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/academicons@1.9.5/css/academicons.min.css">
 <link rel="icon" type="image/svg+xml" href="static/images/icon.svg">
 <title>STAGE-WAM: Hierarchical Generative Replay for Continual Robot Learning with World Action Models</title>
 <meta name="description" content="STAGE-WAM replays previously learned robot tasks by generating stage anchors from text and rolling out briefly from each anchor, preventing the error accumulation of full-episode generative replay.">
@@ -1192,14 +1192,19 @@
 })();
 </script>
 <script>
-// fallback: if the Academicons font cannot load (offline / blocked CDN), show a document icon instead of an empty space
+// fallback: if the Academicons icon font cannot load (offline / blocked CDN), show a document icon instead of an empty space
 (function(){
-  function swap(){
-    var ok=false; try{ var i=document.querySelector('.btn .ai-arxiv'); if(!i) return; var c=getComputedStyle(i,'::before').content; ok=c&&c!=='none'&&c!=='normal'&&document.fonts.check('18px Academicons')&&[].some.call(document.fonts,function(f){return /academicons/i.test(f.family)&&f.status==='loaded'}); }catch(e){}
-    if(ok) return;
-    document.querySelectorAll('.btn .ai-arxiv').forEach(function(i){ var s=document.createElement('span'); s.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>'; i.replaceWith(s.firstChild); });
+  var el=document.querySelector('.btn .ai-arxiv'); if(!el) return;
+  var done=false;
+  function swap(){ if(done) return; done=true; var s=document.createElement('span'); s.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>'; el.replaceWith(s.firstChild); }
+  function hasRule(){ try{ var c=getComputedStyle(el,'::before').content; return c && c!=='none' && c!=='normal'; }catch(e){ return false; } }
+  function check(){
+    if(!hasRule()) return swap();                      // stylesheet did not load
+    if(!(document.fonts && document.fonts.load)) return; // cannot verify: keep the icon
+    document.fonts.load('18px Academicons').then(function(faces){ if(!faces || !faces.length) swap(); }).catch(swap);
   }
-  if(document.fonts&&document.fonts.ready){ document.fonts.ready.then(function(){ setTimeout(swap,1200); }); } else { setTimeout(swap,2000); }
+  window.addEventListener('load', function(){ setTimeout(check, 600); });
+  setTimeout(function(){ if(document.readyState!=='complete') check(); }, 5000);
 })();
 </script>
 </body>
